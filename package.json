@@ -1,0 +1,30 @@
+{
+  "name": "openchamber-oceanus",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": { "openchamber": ">=2.10.0" },
+    "contributes": {
+      "panel": { "id": "oceanus", "name": "Oceanus", "icon": "equalizer", "entry": "panel/index.html" },
+      "page": true,
+      "capabilities": ["files"],
+      "filesystem": ["~/.config/opencode/opencode-oceanus.jsonc", "~/.config/opencode/opencode-oceanus.json"]
+    }
+  },
+  "scripts": {
+    "build": "openchamber-guest-bundle panel/main.ts panel/main.js",
+    "check": "tsc --noEmit && openchamber-guest-check",
+    "verify": "bun run build && bun run check && bun test && bun scripts/browser.ts"
+  },
+  "dependencies": {
+    "@openchamber/sdk": "2.10.0",
+    "jsonc-parser": "3.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "typescript": "^6",
+    "playwright-core": "^1.56"
+  }
+}
