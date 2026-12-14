@@ -24,6 +24,11 @@ nav{margin:14px 0 8px}
 nav button{flex:1}
 #path,code,input{font-family:var(--oc-mono,monospace);font-size:.9em;overflow-wrap:anywhere}
 #path{color:var(--oc-muted);margin-bottom:12px}
+#presets{padding:10px 0;border-top:1px solid var(--oc-border)}
+#preset{margin:0 0 6px}
+#target{max-width:none;flex:1;width:100%}
+#new-preset{margin-top:8px}
+#presets .controls{justify-content:flex-start}
 details{border-top:1px solid var(--oc-border)}
 summary{list-style:none;padding:11px 4px;flex-wrap:wrap}
 summary:after{content:'›';color:var(--oc-muted);font-size:1.3em}
@@ -37,6 +42,7 @@ details[open] summary:after{transform:rotate(90deg)}
 input{flex:1;width:100%;background:var(--oc-bg)}
 .controls{margin-top:10px;flex-wrap:wrap;justify-content:flex-end}
 .warn{color:var(--oc-warning-text)}
+.danger{color:var(--oc-error-text)}
 .error{color:var(--oc-error-text)}
 .ok{color:var(--oc-success-text)}
 footer{position:sticky;bottom:0;background:var(--oc-bg);border-top:1px solid var(--oc-border);padding:10px 0;flex-wrap:wrap}
@@ -48,9 +54,25 @@ footer span{flex:1}
 </style>
 <body>
 <main>
-  <header><h1>Oceanus</h1><small id="preset"></small><button id="reload">重新读取</button></header>
-  <nav><button id="project">当前项目</button><button id="user">用户默认</button></nav>
+  <header><h1>Oceanus</h1><button id="reload">重新读取</button></header>
+  <nav><button id="user">用户默认</button><button id="project">当前项目</button></nav>
   <p id="path"></p>
+  <section id="presets" hidden>
+    <p id="preset"></p>
+    <label for="target">编辑对象</label>
+    <div class="line"><select id="target"></select></div>
+    <div id="new-preset" hidden>
+      <label for="name">新预设名称</label>
+      <input id="name" aria-label="预设名称" placeholder="预设名称" required>
+      <p class="sub">填写名称并配置下方 Agent；预览确认后才保存。可选“设为当前预设”。</p>
+    </div>
+    <div class="controls">
+      <button id="activate">设为当前预设</button>
+      <button id="inherit"></button>
+      <button id="delete" class="danger">删除本层预设</button>
+    </div>
+    <p id="pending" class="warn"></p>
+  </section>
   <p id="note" class="sub"></p>
   <p id="status" role="status">正在读取配置…</p>
   <section id="agents"></section>

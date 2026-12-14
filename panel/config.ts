@@ -14,6 +14,14 @@ type Agents = Record<string, Override>
 type Config = { agents?: Agents; preset?: string; presets?: Record<string, Agents>; disabled_agents?: string[] }
 export type Files = Record<Scope, { path: string; text: string | null; config: Config }>
 export type Change = { agent: string; field: Field; value?: string }
+export type Edit = {
+  scope: Scope
+  target?: string // 不指定预设时编辑独立的 agents 覆盖
+  create?: boolean
+  remove?: boolean
+  active?: string | null // 未指定保持不变，null 删除本层选择
+  changes: Change[]
+}
 
 function checkKeys(node: Node) {
   const keys = new Set<string>()
@@ -69,13 +77,33 @@ export async function load(read: Read, directory: string | null): Promise<Files>
   return { user, project }
 }
 
-export function resolve(files: Files, agent: string) {
+export function presetNames(files: Files, scope: Scope) {
+  const names = new Set(Object.keys(files.user.config.presets ?? {}))
+  if (scope === 'project') {
+    for (const name of Object.keys(files.project.config.presets ?? {})) names.add(name)
+  }
+  return [...names].filter(name => name.trim()).sort((a, b) => a.localeCompare(b))
+}
+
+export function selected(files: Files, scope: Scope) {
+  return (scope === 'project' ? files.project.config.preset : undefined) ?? files.user.config.preset
+}
+
+export function localAgent(files: Files, {scope, target, create}: Edit, agent: string) {
+  if (create) return undefined
+  const config = files[scope].config
+  return target ? config.presets?.[target]?.[agent] : config.agents?.[agent]
+}
+
+// 编辑预设时展示该预设本身，不能让独立的 agents 覆盖或其他预设污染预览。
+export function resolve(files: Files, agent: string, edit?: Edit) {
   const u = files.user.config, p = files.project.config
-  const preset = p.preset ?? u.preset
+  const preset = edit?.create ? edit.target : edit?.target ?? selected(files, 'project')
   const layers = [
-    ['项目覆盖', p.agents?.[agent]], ['用户覆盖', u.agents?.[agent]],
-    ['项目预设', preset ? p.presets?.[preset]?.[agent] : undefined],
-    ['用户预设', preset ? u.presets?.[preset]?.[agent] : undefined]
+    ['项目覆盖', edit?.target || edit?.create ? undefined : p.agents?.[agent]],
+    ['用户覆盖', edit?.target || edit?.create ? undefined : u.agents?.[agent]],
+    ['项目预设', preset && !edit?.create && !(edit?.target && edit.scope === 'user') ? p.presets?.[preset]?.[agent] : undefined],
+    ['用户预设', preset && !edit?.create ? u.presets?.[preset]?.[agent] : undefined]
   ] as const
   const m = layers.find(([, a]) => a?.model !== undefined)
   const v = layers.find(([, a]) => a?.variant !== undefined)
@@ -90,16 +118,47 @@ export function resolve(files: Files, agent: string) {
   }
 }
 
-export function patch(file: Files[Scope], changes: Change[]) {
+export function applyEdit(files: Files, edit: Edit) {
+  const { scope, target, create, remove, active, changes } = edit
+  const file = files[scope]
+  const names = presetNames(files, scope)
+  if (remove && (!target || create || active !== undefined || changes.length ||
+      !Object.hasOwn(file.config.presets ?? {}, target)))
+    throw Error('只能删除当前作用域中已保存的预设，且不能与其他修改同时进行')
+  if (remove && scope === 'user' && files.project.config.preset === target &&
+      !Object.hasOwn(files.project.config.presets ?? {}, target!))
+    throw Error('当前项目固定使用此用户预设，请先切换项目预设或添加项目级同名预设')
+  if (create) {
+    if (!target || !target.trim() || target !== target.trim() || Object.hasOwn(Object.prototype, target))
+      throw Error('请输入有效的预设名称')
+    if (names.includes(target)) throw Error('预设已存在，请直接选择编辑')
+  } else if (target !== undefined && !names.includes(target)) {
+    throw Error('找不到要编辑的预设')
+  }
+  if (typeof active === 'string' && !(create && active === target) && !names.includes(active))
+    throw Error('当前作用域没有该预设')
   let text = file.text ?? '{}\n'
   const indent = text.match(/\n([ \t]+)"/)?.[1] ?? '  '
   const formattingOptions = { insertSpaces: !indent.includes('\t'), tabSize: indent.length, eol: text.includes('\r\n') ? '\r\n' : '\n' }
+  const write = (path: string[], value: unknown) => {
+    text = applyEdits(text, modify(text, path, value, { formattingOptions }))
+  }
+  const prefix = target ? ['presets', target] : ['agents']
+  if (remove) {
+    write(prefix, undefined)
+    if (file.config.preset === target && !(scope === 'project' && Object.hasOwn(files.user.config.presets ?? {}, target!)))
+      write(['preset'], undefined)
+    return { ...file, text, config: decode(text) }
+  }
+  if (create) write(prefix, {})
   for (const { agent, field, value } of changes) {
     if (!Object.hasOwn(roles, agent) || !fields.includes(field)) throw Error('未知配置项')
+    if (field === 'model' && Array.isArray(localAgent(files, edit, agent)?.model)) throw Error('模型数组只读')
     if (value !== undefined && !(field === 'model' ? /^[^\s/#]+\/[^\s#]+(#[^\s#]+)?$/ : /^[^\s#]+$/).test(value))
       throw Error(`${agent}：${field === 'model' ? '请输入 provider/model 或 provider/model#variant' : '变体不能包含空格或 #'}`)
-    text = applyEdits(text, modify(text, ['agents', agent, field], value, { formattingOptions }))
+    write([...prefix, agent, field], value)
   }
+  if (active !== undefined) write(['preset'], active ?? undefined)
   return { ...file, text, config: decode(text) }
 }
 

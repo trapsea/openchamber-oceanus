@@ -1,5 +1,5 @@
 import type { connectHost } from '@openchamber/sdk'
-import { assertFresh, fields, load, patch, resolve, roles, type Change, type Files, type Scope } from './config'
+import { applyEdit, assertFresh, fields, load, localAgent, presetNames, resolve, roles, selected, type Edit, type Files, type Scope } from './config'
 
 type Host = Pick<ReturnType<typeof connectHost>, 'readFile' | 'writeFile' | 'pickModel'>
 const byId = (id: string) => document.getElementById(id)!
@@ -11,24 +11,57 @@ function text(tag: string, content: string, className = '') {
   return el
 }
 
-type Draft = { files: Files; changes: Change[]; scope: Scope }
+type Draft = Edit & { files: Files }
+function start(files: Files, scope: Scope): Draft {
+  const active = selected(files, scope)
+  const target = active && presetNames(files, scope).includes(active) ? active : undefined
+  return { files, scope, changes: [], target }
+}
+function count(draft: Draft) {
+  return draft.changes.length + Number(!!draft.create) + Number(!!draft.remove) + Number(draft.active !== undefined)
+}
 export function mount(host: Host) {
   const drafts = new Map<string | null, Draft>()
   let directory: string | null, state: Draft | undefined
   let picker = false, version = 0, busy = false
   const agents = byId('agents'), preview = byId('preview')
+  const selector = byId('target') as HTMLSelectElement
+  const form = byId('new-preset')
+  const name = byId('name') as HTMLInputElement
   function message(value = '', tone = '') {
     byId('status').textContent = value
     byId('status').className = tone
   }
   function controls() {
-    const n = state?.changes.length ?? 0
+    const n = state ? count(state) : 0
     byId('count').textContent = n ? `${n} 项待保存` : '无未保存修改'
     button('review').disabled = button('discard').disabled = !n || busy
     button('reload').disabled = !!n || busy
     button('user').disabled = !state || !!n || busy
     button('project').disabled = !directory || !state || !!n || busy
-    agents.inert = busy
+    agents.inert = busy || !!state?.remove
+    byId('presets').hidden = !state
+    byId('presets').inert = busy
+    selector.disabled = !!n || busy
+    form.hidden = !state?.create
+    if (!state) return
+    const { files, scope, active, target } = state
+    const local = files[scope].config.preset
+    const activate = button('activate'), inherit = button('inherit')
+    const remove = button('delete')
+    remove.hidden = !target || !!state.create || !Object.hasOwn(files[scope].config.presets ?? {}, target)
+    remove.disabled = busy || (!state.remove && n > 0)
+    remove.textContent = state.remove ? '取消删除' : '删除本层预设'
+    activate.hidden = !target
+    activate.disabled = !!state.remove || (local === target && active === undefined)
+    activate.textContent = active === target ? '取消切换' : local === target && active === undefined ? '已设为当前预设'
+      : scope === 'project' && target === selected(files, scope) ? '固定为项目预设' : '设为当前预设'
+    inherit.hidden = local === undefined
+    inherit.disabled = !!state.remove
+    inherit.textContent = active === null ? '取消清除' : scope === 'project' ? '恢复用户默认' : '清除默认预设'
+    byId('pending').textContent = state.remove ? `待删除：${target}（仅${scope === 'user' ? '用户' : '项目'}配置，须预览确认）`
+      : active === undefined ? '' : active === null
+      ? '待保存：移除本层的预设选择，保留预设内容。' : `待保存：切换到 ${active}`
   }
   async function refresh() {
     const current = ++version
@@ -39,7 +72,7 @@ export function mount(host: Host) {
     try {
       const files = await load(host.readFile, directory)
       if (current !== version) return
-      state = { files, scope: directory ? 'project' : 'user', changes: [] }
+      state = start(files, 'user')
       message()
     } catch (e) {
       if (current === version) message(String(e), 'error')
@@ -57,17 +90,35 @@ export function mount(host: Host) {
     byId('path').textContent = byId('preset').textContent = byId('note').textContent = ''
     controls()
     if (!state) return
-    const { files, scope, changes } = state
+    const { files, scope, changes, target: editing } = state
+    button('project').textContent = files.project.text === null ? '添加当前项目配置' : '当前项目'
     for (const s of ['project', 'user']) button(s).setAttribute('aria-pressed', String(scope === s))
-    const preset = resolve(files, 'oceanus').preset
-    byId('preset').textContent = preset ? `预设 · ${preset}` : '无预设'
+    const preset = selected(files, scope)
+    const names = presetNames(files, scope)
+    const inherited = scope === 'project' && files.project.config.preset === undefined && preset
+    byId('preset').textContent = `${scope === 'user' ? '用户默认预设' : '当前预设'}：${preset || '未设置'}${inherited ? '（继承用户默认）' : ''}`
+    selector.replaceChildren(new Option('独立覆盖 · agents', ''))
+    for (const id of names) {
+      const user = !!files.user.config.presets?.[id]
+      const project = scope === 'project' && !!files.project.config.presets?.[id]
+      const source = project ? (user ? '项目 + 用户' : '项目') : '用户'
+      selector.add(new Option(`${id} · ${source}`, `preset:${id}`))
+    }
+    selector.add(new Option('＋ 新建预设', 'new'))
+    selector.value = state.create ? 'new' : editing ? `preset:${editing}` : ''
+    name.value = state.create ? editing ?? '' : ''
     byId('path').textContent = `${files[scope].text === null ? '将新建' : '编辑'} ${target()}`
-    byId('note').textContent = '摘要为已保存的配置推算值。仅支持默认用户目录；自定义或远程配置请先核对路径。'
+    byId('note').textContent = (editing || state.create
+      ? '摘要仅显示所选预设，不含独立覆盖。选择不会自动激活。'
+      : '独立覆盖优先于预设，摘要显示当前项目的合并结果。')
+      + (!names.length && !state.create ? ' 暂无预设，可新建。' : '')
+      + (scope === 'user' && files.project.config.preset !== undefined ? ` 当前项目已固定预设：${files.project.config.preset}。` : '')
+      + (scope === 'user' ? ' 仅支持默认用户目录。' : '')
       + (files.project.text === null && files.user.text === null ? ' 尚未找到配置，请确认已安装 Oceanus。' : '')
-      + (preset && !files.project.config.presets?.[preset] && !files.user.config.presets?.[preset] ? ' 当前预设不存在。' : '')
+      + (preset && !names.includes(preset) ? ' 当前预设不存在。' : '')
     for (const [agent, role] of Object.entries(roles)) {
-      const effective = resolve(files, agent)
-      const local = files[scope].config.agents?.[agent]
+      const effective = resolve(files, agent, state)
+      const local = localAgent(files, state, agent)
       const row = document.createElement('details')
       row.innerHTML = `<summary><div class="identity"><strong></strong><small></small></div><div class="selection"><code></code><small></small></div></summary>
         <div class="editor"><p class="sub"></p>
@@ -147,40 +198,100 @@ export function mount(host: Host) {
       }
     }
   }
+  selector.onchange = () => {
+    if (selector.value === 'new') {
+      state = { ...state!, target: undefined, create: true }
+      render()
+      message('新预设草稿：填写名称后，直接展开下方 Agent 配置模型。')
+      name.focus()
+      return
+    }
+    state!.target = selector.value ? selector.value.slice('preset:'.length) : undefined
+    message()
+    render()
+  }
+  name.oninput = () => {
+    if (!state?.create) return
+    const old = state.target
+    state.target = name.value.trim() || undefined
+    if (state.active === old && old !== undefined) state.active = state.target
+    preview.hidden = true
+    controls()
+  }
+  function selectActive(value: string | null) {
+    if (!state) return
+    state.active = value === state.active || value === state.files[state.scope].config.preset ? undefined : value
+    preview.hidden = true
+    message()
+    controls()
+  }
+  button('activate').onclick = () => selectActive(state!.target!)
+  button('inherit').onclick = () => selectActive(null)
+  button('delete').onclick = () => {
+    state!.remove = !state!.remove
+    preview.hidden = true
+    message()
+    controls()
+  }
   for (const scope of ['project', 'user'] as const) button(scope).onclick = () => {
-    state!.scope = scope
+    state = start(state!.files, scope)
     message()
     render()
   }
   button('reload').onclick = refresh
   button('discard').onclick = () => {
     drafts.delete(directory)
-    state!.changes = []
+    state = start(state!.files, state!.scope)
     message()
     render()
   }
   button('review').onclick = () => {
-    const { files, scope, changes } = state!
+    const draft = state!
+    const { files, scope, changes, active, target: editing } = draft
     try {
-      const updated = patch(files[scope], changes)
+      const updated = applyEdit(files, draft)
       const next = { ...files, [scope]: updated }
       message()
       preview.replaceChildren(text('strong', `保存到 ${target()}`))
-      for (const agent of new Set(changes.map(c => c.agent))) {
+      if (draft.remove) {
+        preview.append(text('p', `确认删除${scope === 'user' ? '用户' : '项目'}配置中的预设“${editing}”，该预设的全部字段将被移除。`, 'warn'))
+        if (scope === 'project' && editing && Object.hasOwn(files.user.config.presets ?? {}, editing))
+          preview.append(text('p', '用户级同名预设仍然保留，项目将继承它。', 'warn'))
+        if (scope === 'user' && editing && Object.hasOwn(files.project.config.presets ?? {}, editing))
+          preview.append(text('p', '当前项目的同名预设仍然保留；其他项目的引用无法检查。', 'warn'))
+        if (files[scope].config.preset === editing && updated.config.preset === undefined)
+          preview.append(text('p', '本层当前预设选择也将清除。', 'warn'))
+        if (scope === 'user')
+          preview.append(text('p', '其他项目可能引用此用户预设，本操作无法检查或修改它们。', 'warn'))
+      }
+      if (draft.create || changes.length)
+        preview.append(text('p', editing ? `${draft.create ? '新建' : '编辑'}预设：${editing}` : '编辑独立覆盖'))
+      if (active !== undefined) {
+        preview.append(text('p', `本层预设：${files[scope].config.preset ?? '未设置'} → ${active ?? '移除选择'}`))
+      }
+      const nextPreset = selected(next, 'project')
+      preview.append(text('p', `保存后当前项目使用：${nextPreset || '无预设'}`))
+      if (scope === 'user' && files.project.config.preset !== undefined)
+        preview.append(text('p', '项目已固定预设，用户默认选择不会替换项目选择。', 'warn'))
+      if (editing && nextPreset !== editing && (changes.length || draft.create))
+        preview.append(text('p', '正在编辑的预设在当前项目中未启用。', 'warn'))
+      const affected = new Set(changes.map(c => c.agent))
+      if (active !== undefined || draft.remove) for (const agent of Object.keys(roles)) affected.add(agent)
+      for (const agent of affected) {
         const after = resolve(next, agent)
         const before = resolve(files, agent)
         const lines = changes.filter(c => c.agent === agent).map(c =>
-          `${c.field}：${files[scope].config.agents?.[agent]?.[c.field] ?? '继承'} → ${c.value ?? '继承'}`)
-        const info = text('p', `${agent} · ${lines.join('，')}`)
+          `${c.field}：${localAgent(files, draft, agent)?.[c.field] ?? '继承'} → ${c.value ?? '继承'}`)
+        const info = text('p', [agent, ...lines].join(' · '))
         info.append(document.createElement('br'), text('small', `预计：${after.model || '跟随会话'} · ${after.variant || '默认'}（${after.modelSource} / ${after.variantSource}）`))
         if (before.model !== after.model && after.variant)
           info.append(text('div', `请确认新模型支持 ${after.variant}`, 'warn'))
-        if (before.model === after.model && before.variant === after.variant)
+        if (lines.length && before.model === after.model && before.variant === after.variant && (!editing || nextPreset === editing))
           info.append(text('div', '当前项目推算结果未变化，请检查覆盖优先级。', 'warn'))
         preview.append(info)
       }
       const save = document.createElement('button')
-      save.textContent = scope === 'user' ? '确认保存用户默认' : '确认保存项目配置'
+      save.textContent = draft.remove ? '确认删除并保存' : scope === 'user' ? '确认保存用户默认' : '确认保存项目配置'
       save.className = 'primary'
       save.onclick = async () => {
         const current = version, key = directory, path = target()
@@ -193,7 +304,7 @@ export function mount(host: Host) {
           await host.writeFile(updated.path, updated.text)
           drafts.delete(key)
           if (version !== current) return
-          state = { files: next, scope, changes: [] }
+          state = active === null || draft.remove ? start(next, scope) : { files: next, scope, changes: [], target: editing }
           render()
           message(`已保存：${path}。请重新加载 Oceanus / OpenCode 以确保生效。`, 'ok')
           byId('status').scrollIntoView({ block: 'nearest' })
@@ -211,16 +322,18 @@ export function mount(host: Host) {
       preview.scrollIntoView({ block: 'start' })
     } catch (e) {
       message(String(e), 'error')
-      byId('status').scrollIntoView()
+      if (draft.create) { name.focus(); name.scrollIntoView({ block: 'nearest' }) }
+      else byId('status').scrollIntoView()
     }
   }
   return (dir: string | null, canPick: boolean) => {
     picker = canPick
     if (directory === dir) return
-    if (state?.changes.length) drafts.set(directory, state)
+    if (state && count(state)) drafts.set(directory, state)
     directory = dir
     const draft = drafts.get(dir)
     if (!draft) { void refresh(); return }
+    drafts.delete(dir)
     version++
     busy = false
     state = draft

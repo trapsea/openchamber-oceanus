@@ -1,7 +1,9 @@
 import { test, expect } from 'bun:test'
-import { load, resolve, patch, assertFresh, decode } from '../panel/config'
+import { load, resolve, applyEdit, assertFresh, decode, presetNames, selected, type Change, type Files } from '../panel/config'
 
 const missing = () => { throw { code: 'NOT_FOUND' } }
+const patch = (project: Files['project'], changes: Change[]) =>
+  applyEdit({ project, user: {path:'',text:null,config:{}} }, {scope:'project', changes})
 test('显式用户模型优先于项目预设，项目单独覆盖变体', async () => {
   const files = await load(async path => ({ content: path.startsWith('~')
     ? '{"preset":"fast","agents":{"oracle":{"model":"a/b#low"}}}'
@@ -31,4 +33,59 @@ test('不存在时选 JSONC，已有 JSON 则原位更新；错误文件不能�
   expect(() => decode('{"agents":')).toThrow()
   expect(() => patch(files.project,[{agent:'oracle',field:'model',value:'no-provider'}])).toThrow()
   await expect(load(async () => {throw Error('拒绝访问')}, null)).rejects.toThrow('拒绝访问')
+})
+
+test('合并两层同名预设，编辑未激活预设时不受独立覆盖影响', async () => {
+  const files = await load(async path => ({content:path.startsWith('~')
+    ? '{"preset":"A","presets":{"A":{},"B":{"oracle":{"model":"b/model","variant":"low"}}},"agents":{"oracle":{"model":"user/model"}}}'
+    : '{\n // 保留\n "presets":{"B":{"oracle":{"variant":"high","temperature":0.2}},"C":{}},\n "agents":{"oracle":{"variant":"max"}}\n}'}), '/repo')
+  expect(presetNames(files,'user')).toEqual(['A','B'])
+  expect(presetNames(files,'project')).toEqual(['A','B','C'])
+  const edit = {scope:'project',target:'B',changes:[]} as const
+  expect(resolve(files,'oracle',{...edit,changes:[]})).toMatchObject({model:'b/model',variant:'high'})
+  expect(resolve(files,'oracle',{...edit,scope:'user',changes:[]})).toMatchObject({model:'b/model',variant:'low'})
+  files.project = applyEdit(files,{...edit,changes:[{agent:'oracle',field:'model',value:'new/model'}]})
+  expect(files.project.text).toContain('// 保留')
+  expect(files.project.config.presets?.B.oracle).toEqual({variant:'high',temperature:0.2,model:'new/model'})
+  expect(selected(files,'project')).toBe('A')
+  const before = files.project.config
+  files.project = applyEdit(files,{scope:'project',active:'B',changes:[]})
+  expect(files.project.config).toEqual({...before,preset:'B'})
+  expect(resolve(files,'oracle')).toMatchObject({model:'user/model',variant:'max',preset:'B'})
+  files.project = applyEdit(files,{scope:'project',active:null,changes:[]})
+  expect(files.project.config).toEqual(before)
+  expect(selected(files,'project')).toBe('A')
+  expect(() => applyEdit(files,{scope:'user',active:'C',changes:[]})).toThrow()
+})
+
+test('新建预设可同时激活，名称按单一键处理，禁止重名与未知选择', async () => {
+  const files = await load(missing,'/repo')
+  const name = '自定义.1'
+  const edit = {scope:'user' as const,target:name,create:true,active:name,changes:[]}
+  files.user = applyEdit(files,{...edit,changes:[{agent:'oracle',field:'model',value:'a/b'}]})
+  expect(files.user.config).toEqual({preset:name,presets:{[name]:{oracle:{model:'a/b'}}}})
+  for (const target of [' ',name,'__proto__']) expect(() => applyEdit(files,{...edit,target})).toThrow()
+  expect(() => applyEdit(files,{scope:'project',active:'不存在',changes:[]})).toThrow()
+  files.project = applyEdit(files,{scope:'project',target:name,changes:[{agent:'oracle',field:'variant',value:'high'}]})
+  expect(files.project.config).toEqual({presets:{[name]:{oracle:{variant:'high'}}}})
+  expect(resolve(files,'oracle')).toMatchObject({model:'a/b',variant:'high'})
+})
+
+test('仅删除本层定义并保护项目引用', async () => {
+  const files = await load(async path => ({content:path.startsWith('~')
+    ? '{"preset":"shared","presets":{"shared":{"oracle":{"model":"a/b"}},"other":{}},"agents":{"fixer":{"model":"x/y"}}}'
+    : '{"preset":"shared","presets":{"shared":{"oracle":{"variant":"high"}}},"otherSetting":true}'}), '/repo')
+  const userBefore = files.user.text
+  files.project = applyEdit(files,{scope:'project',target:'shared',remove:true,changes:[]})
+  expect(files.user.text).toBe(userBefore)
+  expect(files.project.config.preset).toBe('shared')
+  expect(resolve(files,'oracle')).toMatchObject({model:'a/b',variant:''})
+  expect(() => applyEdit(files,{scope:'project',target:'shared',remove:true,changes:[]})).toThrow()
+  expect(() => applyEdit(files,{scope:'user',target:'shared',remove:true,changes:[]})).toThrow('当前项目固定')
+  files.project = applyEdit(files,{scope:'project',active:null,changes:[]})
+  files.user = applyEdit(files,{scope:'user',target:'shared',remove:true,changes:[]})
+  expect(files.user.config.preset).toBeUndefined()
+  expect(files.user.config.presets).toEqual({other:{}})
+  expect(files.user.config.agents).toEqual({fixer:{model:'x/y'}})
+  expect(() => applyEdit(files,{scope:'user',target:'other',remove:true,changes:[{agent:'oracle',field:'model',value:'a/b'}]})).toThrow()
 })
