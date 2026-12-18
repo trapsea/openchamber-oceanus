@@ -18,6 +18,8 @@
 
 实时读取要求运行 OpenChamber 的机器上能执行 `opencode` 命令，并且该命令能连接到当前 OpenCode 服务。扩展服务只提供鉴权的只读查询接口（仅返回模型变体和 9 个 Oceanus Agent 的 `system` 文本），不会读取或返回模型密钥，也不会写入 OpenCode 配置。若服务未授权、`opencode` 不可用或模型不在当前列表中，面板会显示错误并保留手动继承/当前值，不会退回固定思考级别列表。
 
+扩展服务会依次查找 `OPENCODE_BINARY`/`OPENCODE_PATH` 等显式环境变量、`PATH`，以及常见安装目录。Windows 下会识别 `.exe`、`.cmd`、`.bat` 并按 `PATHEXT` 搜索，支持 `%USERPROFILE%\.opencode\bin\opencode.exe`、npm/Scoop/Chocolatey/Bun、WinGet 等标准位置；`.cmd` 会通过 `ComSpec` 调用。若 OpenCode CLI 安装在非标准目录且未加入 `PATH`，请将其目录加入运行 OpenChamber 的环境变量。
+
 仓库已包含构建产物，安装时无需运行 Bun 或 npm。以后可在扩展列表中选择 **更新（Update）**。如果已从本地目录添加同名扩展，请先保存草稿，再移除本地安装并使用上面的地址重新添加。
 
 ## 切换和编辑预设

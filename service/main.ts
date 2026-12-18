@@ -1,8 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute } from 'node:path'
+import { buildOpenCodeLaunch, resolveOpenCodeCandidates, type LaunchSpec } from './opencode-command'
 import { parseAgentPrompts, parseCatalog, variantsFor, type ModelCatalog } from './catalog'
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT)
@@ -12,14 +12,15 @@ const promptCache = new Map<string, { at: number; prompts: Record<string, string
 const CACHE_MS = 3000
 
 type RunError = Error & { code?: string; killed?: boolean }
+let resolvedLaunch: LaunchSpec | undefined
 
-function runOpenCode(binary: string, operation: string, directory: string | undefined): Promise<string> {
-  const args = ['api']
+function runOpenCode(launch: LaunchSpec, operation: string, directory: string | undefined): Promise<string> {
+  const args = [...launch.prefixArgs, 'api']
   if (directory) args.push('--param', `location[directory]=${directory}`)
   args.push(operation)
   return new Promise((resolve, reject) => {
     execFile(
-      binary,
+      launch.command,
       args,
       {
         ...(directory && existsSync(directory) ? { cwd: directory } : {}),
@@ -31,7 +32,7 @@ function runOpenCode(binary: string, operation: string, directory: string | unde
       (error, stdout, stderr) => {
         if (!error) return resolve(stdout)
         const message = (stderr || error.message || '').trim().slice(0, 500)
-        const wrapped = new Error(message || `${binary} 执行失败`) as RunError
+        const wrapped = new Error(message || `${launch.command} 执行失败`) as RunError
         wrapped.code = typeof error.code === 'string' ? error.code : undefined
         wrapped.killed = error.killed
         reject(wrapped)
@@ -41,14 +42,39 @@ function runOpenCode(binary: string, operation: string, directory: string | unde
 }
 
 async function runApi(operation: string, directory: string | undefined): Promise<string> {
-  try {
-    return await runOpenCode('opencode', operation, directory)
-  } catch (error) {
-    if ((error as RunError).code !== 'ENOENT') throw error
-    const fallback = join(homedir(), '.opencode', 'bin', 'opencode')
-    if (!existsSync(fallback)) throw new Error('未找到 opencode 命令，无法读取实时信息')
-    return await runOpenCode(fallback, operation, directory)
+  if (resolvedLaunch) {
+    try {
+      return await runOpenCode(resolvedLaunch, operation, directory)
+    } catch (error) {
+      const code = (error as RunError).code
+      if (code === 'ENOENT' || code === 'EACCES' || code === 'EINVAL' || code === 'ENOEXEC') {
+        resolvedLaunch = undefined
+      } else {
+        throw error
+      }
+    }
   }
+  const candidates = resolveOpenCodeCandidates()
+  if (candidates.length === 0) {
+    const error = new Error('未找到 opencode 命令。请确认 OpenCode CLI 已安装且可在 PATH 中执行，或安装到用户目录下的 .opencode/bin（Windows 为 opencode.exe）。') as RunError
+    error.code = 'ENOENT'
+    throw error
+  }
+  let lastError: unknown
+  for (const candidate of candidates) {
+    const launch = buildOpenCodeLaunch(candidate)
+    try {
+      const output = await runOpenCode(launch, operation, directory)
+      resolvedLaunch = launch
+      return output
+    } catch (error) {
+      lastError = error
+      const code = (error as RunError).code
+      if (code === 'ENOENT' || code === 'EACCES' || code === 'EINVAL' || code === 'ENOEXEC') continue
+      throw error
+    }
+  }
+  throw lastError ?? new Error('无法执行 opencode 命令')
 }
 
 async function loadModels(directory: string | undefined, fresh: boolean) {
