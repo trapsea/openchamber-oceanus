@@ -154,7 +154,8 @@ export function applyEdit(files: Files, edit: Edit) {
   for (const { agent, field, value } of changes) {
     if (!Object.hasOwn(roles, agent) || !fields.includes(field)) throw Error('未知配置项')
     if (field === 'model' && Array.isArray(localAgent(files, edit, agent)?.model)) throw Error('模型数组只读')
-    if (value !== undefined && !(field === 'model' ? /^[^\s/#]+\/[^\s#]+(#[^\s#]+)?$/ : /^[^\s#]+$/).test(value))
+    if (value !== undefined && (field === 'model' || field === 'variant') &&
+        !(field === 'model' ? /^[^\s/#]+\/[^\s#]+(#[^\s#]+)?$/ : /^[^\s#]+$/).test(value))
       throw Error(`${agent}：${field === 'model' ? '请输入 provider/model 或 provider/model#variant' : '变体不能包含空格或 #'}`)
     write([...prefix, agent, field], value)
   }

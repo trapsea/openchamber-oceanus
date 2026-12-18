@@ -1,7 +1,7 @@
 import type { connectHost } from '@openchamber/sdk'
-import { applyEdit, assertFresh, fields, load, localAgent, presetNames, resolve, roles, selected, type Edit, type Files, type Scope } from './config'
+import { applyEdit, assertFresh, load, localAgent, presetNames, resolve, roles, selected, type Edit, type Files, type Scope } from './config'
 
-type Host = Pick<ReturnType<typeof connectHost>, 'readFile' | 'writeFile' | 'pickModel'>
+type Host = Pick<ReturnType<typeof connectHost>, 'readFile' | 'writeFile' | 'pickModel' | 'serviceRequest'>
 const byId = (id: string) => document.getElementById(id)!
 const button = (id: string) => byId(id) as HTMLButtonElement
 function text(tag: string, content: string, className = '') {
@@ -19,6 +19,11 @@ function start(files: Files, scope: Scope): Draft {
 }
 function count(draft: Draft) {
   return draft.changes.length + Number(!!draft.create) + Number(!!draft.remove) + Number(draft.active !== undefined)
+}
+function itemModel(raw: unknown): string {
+  const first = Array.isArray(raw) ? raw[0] : raw
+  return typeof first === 'string' ? first : first && typeof first === 'object' && typeof (first as { id?: unknown }).id === 'string'
+    ? (first as { id: string }).id : ''
 }
 export function mount(host: Host) {
   const drafts = new Map<string | null, Draft>()
@@ -116,86 +121,203 @@ export function mount(host: Host) {
       + (scope === 'user' ? ' 仅支持默认用户目录。' : '')
       + (files.project.text === null && files.user.text === null ? ' 尚未找到配置，请确认已安装 Oceanus。' : '')
       + (preset && !names.includes(preset) ? ' 当前预设不存在。' : '')
+
     for (const [agent, role] of Object.entries(roles)) {
       const effective = resolve(files, agent, state)
       const local = localAgent(files, state, agent)
       const row = document.createElement('details')
       row.innerHTML = `<summary><div class="identity"><strong></strong><small></small></div><div class="selection"><code></code><small></small></div></summary>
         <div class="editor"><p class="sub"></p>
-        <label for="${agent}-model">模型覆盖</label><div class="line"><input id="${agent}-model" spellcheck="false" placeholder="继承 · provider/model"><button>选择</button></div>
+        <label for="${agent}-model">模型覆盖</label><div class="line"><input id="${agent}-model" spellcheck="false" placeholder="继承 · provider/model"><button type="button" class="choose-model">选择</button></div>
         <label for="${agent}-variant">思考级别 / 模型变体</label>
-        <div class="line"><select aria-label="${agent} 思考级别">
-          <option value="">继承</option><option value="minimal">最低</option><option value="low">低</option>
-          <option value="medium">中</option><option value="high">高</option><option value="xhigh">极高</option>
-          <option value="max">max</option><option value="thinking">thinking</option><option value="default">default</option>
-          <option value=" ">自定义</option>
-        </select><input id="${agent}-variant" placeholder="输入变体名称" spellcheck="false"></div>
-        <p class="sub">留空移除本层覆盖。变体建议未经模型验证，切换模型后请核对。</p>
-        <div class="controls"><button>恢复继承</button></div></div>`
+        <div class="line"><select id="${agent}-variant" aria-label="${agent} 思考级别"></select><button type="button" class="variant-refresh" title="重新读取当前模型的思考级别">刷新</button></div>
+        <p class="sub variant-status"></p>
+        <p class="sub">思考级别实时读取自 OpenCode 模型列表；留空表示继承，不再手工预设固定选项。</p>
+        <div class="controls"><button type="button" class="reset-model">恢复模型继承</button></div></div>`
       agents.append(row)
-      const [model, variant] = row.querySelectorAll('input')
-      const levelSelect = row.querySelector('select')!
-      const syncLevel = () => {
-        const name = variant.value.trim()
-        levelSelect.value = Array.from(levelSelect.options).some(o => o.value === name) ? name : ' '
-      }
-      levelSelect.onchange = () => {
-        if (levelSelect.value === ' ') { variant.focus(); variant.select(); return }
-        variant.value = levelSelect.value
-        variant.dispatchEvent(new Event('input'))
-      }
-      const [choose, reset] = row.querySelectorAll('button')
+
+      const model = row.querySelector(`#${agent}-model`) as HTMLInputElement
+      const choose = row.querySelector('.line button') as HTMLButtonElement
+      const variant = row.querySelector(`#${agent}-variant`) as HTMLSelectElement
+      const refreshVariants = row.querySelector('.variant-refresh') as HTMLButtonElement
+      const status = row.querySelector('.variant-status') as HTMLElement
+      const reset = row.querySelector('.reset-model') as HTMLButtonElement
       const [desc, level] = row.querySelectorAll('small')
       const title = row.querySelector('strong')!
+      const editorInfo = row.querySelector('.editor > p.sub')!
+
       desc.textContent = role + (effective.disabled ? ' · 已禁用' : '')
       row.querySelector('code')!.textContent = effective.model || '跟随会话'
       level.textContent = (effective.array ? '数组首项 · ' : '') + (effective.variant || '默认')
-      row.querySelector('p')!.textContent = `模型：${effective.modelSource} · 变体：${effective.variantSource}`
-      if (Array.isArray(local?.model)) {
-        row.querySelector('.editor')!.prepend(text('p', `高级模型数组只读：${JSON.stringify(local.model)}`, 'warn'))
+      editorInfo.textContent = `模型：${effective.modelSource} · 变体：${effective.variantSource}`
+      const mark = () => { title.textContent = agent + (changes.some(c => c.agent === agent) ? ' •' : '') }
+      mark()
+
+      const localModel = local?.model
+      let modelValue = ''
+      if (typeof localModel === 'string') modelValue = localModel
+      else if (Array.isArray(localModel)) modelValue = itemModel(localModel)
+      else {
+        const modelChange = changes.find(c => c.agent === agent && c.field === 'model')
+        if (modelChange) modelValue = modelChange.value ?? ''
+      }
+      // 草稿中的模型优先于已保存配置。
+      const modelDraft = changes.find(c => c.agent === agent && c.field === 'model')
+      if (modelDraft) modelValue = modelDraft.value ?? ''
+      model.value = modelValue
+      if (Array.isArray(localModel)) {
+        row.querySelector('.editor')!.prepend(text('p', `高级模型数组只读：${JSON.stringify(localModel)}`, 'warn'))
         model.disabled = true
         reset.textContent = '清除变体覆盖'
       }
-      const mark = () => { title.textContent = agent + (changes.some(c => c.agent === agent) ? ' •' : '') }
-      mark()
-      for (const field of fields) {
-        const input = field === 'model' ? model : variant
-        const original = local?.[field]
-        if (input.disabled) continue
-        const draft = changes.find(c => c.agent === agent && c.field === field)
-        input.value = (draft ? draft.value : original as string) ?? ''
-        input.oninput = () => {
-          if (field === 'variant') syncLevel()
-          const i = changes.findIndex(c => c.agent === agent && c.field === field)
-          if (i >= 0) changes.splice(i, 1)
-          const value = input.value.trim() || undefined
-          if (value !== original) changes.push({ agent, field, value })
-          mark()
-          preview.hidden = true
-          message()
-          controls()
+
+      const getModel = () => {
+        const value = model.value.trim().split('#')[0]
+        if (value) return value
+        if (Array.isArray(localModel)) return itemModel(localModel).split('#')[0]
+        const draftModel = changes.find(c => c.agent === agent && c.field === 'model')
+        if (draftModel) return (draftModel.value ?? '').split('#')[0]
+        return effective.model.split('#')[0]
+      }
+      const getVariant = () => {
+        const draftVariant = changes.find(c => c.agent === agent && c.field === 'variant')
+        return draftVariant ? draftVariant.value ?? '' : local?.variant ?? ''
+      }
+      const setDraft = (field: 'model' | 'variant', value?: string) => {
+        const i = changes.findIndex(c => c.agent === agent && c.field === field)
+        if (i >= 0) changes.splice(i, 1)
+        const original = field === 'model' ? local?.model : local?.variant
+        if (value !== undefined && value !== original) changes.push({ agent, field, value })
+        mark()
+        preview.hidden = true
+        message()
+        controls()
+      }
+
+      let loaded: { found: boolean; variants: string[] } | null = null
+      let loadError = ''
+      let loading = false
+      let loadToken = 0
+      let timer: ReturnType<typeof setTimeout> | undefined
+
+      const paintOptions = () => {
+        const current = getVariant()
+        variant.replaceChildren(new Option('继承', ''))
+        if (loaded?.found) {
+          for (const id of loaded.variants) variant.add(new Option(id, id))
+        }
+        if (current && !loaded?.variants.includes(current)) {
+          const label = loaded ? `${current}（当前模型未列出）` : `${current}（当前配置）`
+          variant.add(new Option(label, current))
+        }
+        variant.value = current
+        const modelId = getModel()
+        variant.disabled = loading || !modelId
+        refreshVariants.disabled = loading
+        status.className = 'sub variant-status'
+        if (loading) {
+          status.textContent = '正在实时读取 OpenCode 模型列表…'
+        } else if (!modelId) {
+          status.textContent = '先设置模型，随后会实时加载该模型可用的思考级别。'
+        } else if (loadError) {
+          status.textContent = `无法读取思考级别：${loadError}`
+          status.classList.add('error')
+        } else if (loaded) {
+          if (!loaded.found) {
+            status.textContent = '实时模型列表中没有找到该模型，请检查模型 ID，或点击“刷新”。'
+            status.classList.add('warn')
+          } else if (loaded.variants.length === 0) {
+            status.textContent = '当前模型未声明可切换的思考级别，保持继承即可。'
+          } else if (current && !loaded.variants.includes(current)) {
+            status.textContent = `当前配置的“${current}”不在该模型的实时变体中，请重新选择。`
+            status.classList.add('warn')
+          } else {
+            status.textContent = `已从 OpenCode 加载 ${loaded.variants.length} 个思考级别。`
+          }
         }
       }
-      syncLevel()
+      const loadVariants = async (fresh = false) => {
+        const modelId = getModel()
+        const tokenValue = ++loadToken
+        if (timer) { clearTimeout(timer); timer = undefined }
+        if (!modelId || !/^[^\s/]+\/.+/.test(modelId)) {
+          loaded = null
+          loadError = !modelId ? '' : '模型格式应为 provider/model'
+          loading = false
+          paintOptions()
+          return
+        }
+        loading = true
+        loaded = null
+        loadError = ''
+        paintOptions()
+        try {
+          const query: Record<string, string> = { model: modelId }
+          if (directory) query.directory = directory
+          if (fresh) query.fresh = '1'
+          const result = await host.serviceRequest({ method: 'GET', path: '/variants', query })
+          if (tokenValue !== loadToken || !row.isConnected) return
+          let payload: unknown
+          try { payload = JSON.parse(result.body) } catch { throw Error('服务返回格式错误') }
+          const data = payload as { found?: unknown; variants?: unknown; error?: unknown }
+          if (result.status !== 200) throw Error(typeof data?.error === 'string' ? data.error : `服务返回 HTTP ${result.status}`)
+          if (!data || typeof data.found !== 'boolean' || !Array.isArray(data.variants))
+            throw Error('服务返回格式错误')
+          loaded = { found: data.found, variants: data.variants.filter((x): x is string => typeof x === 'string') }
+        } catch (e) {
+          if (tokenValue === loadToken && row.isConnected) {
+            loadError = e instanceof Error ? e.message : String(e)
+          }
+        } finally {
+          if (tokenValue === loadToken && row.isConnected) {
+            loading = false
+            paintOptions()
+          }
+        }
+      }
+      const scheduleLoad = () => {
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(() => { timer = undefined; void loadVariants(false) }, 350)
+      }
+
+      model.oninput = () => {
+        setDraft('model', model.value.trim() || undefined)
+        scheduleLoad()
+      }
+      model.onchange = () => { void loadVariants(false) }
+      variant.onchange = () => {
+        setDraft('variant', variant.value || undefined)
+        paintOptions()
+      }
+      refreshVariants.onclick = () => { void loadVariants(true) }
       choose.hidden = !picker || model.disabled
       choose.onclick = async () => {
         const current = version
-        const id = (model.value || effective.model).split('#')[0]
+        const id = (model.value || getModel()).split('#')[0]
         const slash = id.indexOf('/')
         try {
           const ref = await host.pickModel(slash > 0 ? { current: { providerID: id.slice(0, slash), modelID: id.slice(slash + 1) } } : {})
           if (!ref || version !== current || !row.isConnected || busy) return
           model.value = `${ref.providerID}/${ref.modelID}`
-          model.dispatchEvent(new Event('input'))
-          variant.focus()
+          setDraft('model', model.value)
+          await loadVariants(false)
         } catch (e) { if (current === version) message(`选择失败，可手动填写：${e}`, 'error') }
       }
       reset.onclick = () => {
-        for (const input of [model, variant]) if (!input.disabled) {
-          input.value = ''
-          input.dispatchEvent(new Event('input'))
+        if (!model.disabled) {
+          model.value = ''
+          setDraft('model', undefined)
         }
+        variant.value = ''
+        setDraft('variant', undefined)
+        loaded = null
+        loadError = ''
+        loading = false
+        paintOptions()
+        scheduleLoad()
       }
+      row.addEventListener('toggle', () => { if (row.open) void loadVariants(false) })
+      paintOptions()
     }
   }
   selector.onchange = () => {

@@ -7,5 +7,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["panel"]
+  "include": ["panel", "service"]
 }

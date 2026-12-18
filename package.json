@@ -1,6 +1,6 @@
 {
   "name": "openchamber-oceanus",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "openchamber": {
@@ -10,13 +10,18 @@
       "panel": { "id": "oceanus", "name": "Oceanus", "icon": "equalizer", "entry": "panel/index.html" },
       "page": true,
       "capabilities": ["files"],
-      "filesystem": ["~/.config/opencode/opencode-oceanus.jsonc", "~/.config/opencode/opencode-oceanus.json"]
+      "filesystem": ["~/.config/opencode/opencode-oceanus.jsonc", "~/.config/opencode/opencode-oceanus.json"],
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "permissions": { "exec": ["opencode"] }
+      }
     }
   },
   "scripts": {
-    "build": "openchamber-guest-bundle panel/main.ts panel/main.js",
+    "build": "openchamber-guest-bundle panel/main.ts panel/main.js && openchamber-guest-bundle --node service/main.ts service/main.js",
     "check": "tsc --noEmit && openchamber-guest-check",
-    "verify": "bun run build && bun run check && bun test && bun scripts/browser.ts"
+    "verify": "bun run build && bun run check && bun test && bun scripts/service.ts && bun scripts/browser.ts"
   },
   "dependencies": {
     "@openchamber/sdk": "2.10.0",

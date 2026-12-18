@@ -3,128 +3,208 @@ import { strict as assert } from 'node:assert'
 import { readFileSync } from 'node:fs'
 import { build } from 'bun'
 
-const bundle = await build({entrypoints:['panel/app.ts'],target:'browser'})
-const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome', args:['--no-sandbox'] })
+const bundle = await build({ entrypoints: ['panel/app.ts'], target: 'browser' })
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome', args: ['--no-sandbox'] })
 try {
-  const page = await browser.newPage({viewport:{width:340,height:720}})
+  const page = await browser.newPage({ viewport: { width: 340, height: 720 } })
   page.setDefaultTimeout(3000)
-  await page.setContent(readFileSync('panel/index.html','utf8').replace('<script src="main.js"></script>',''))
-  await page.addScriptTag({type:'module',content:`${await bundle.outputs[0].text()}
+  page.on('pageerror', error => console.error('PAGEERROR:', error))
+  page.on('console', msg => { if (msg.type() === 'error') console.error('CONSOLE:', msg.text()) })
+  await page.setContent(readFileSync('panel/index.html', 'utf8').replace('<script src="main.js"></script>', ''))
+  const script = `${await bundle.outputs[0].text()}
     window.files = {}
+    window.variantCatalog = {
+      'example/test': ['low', 'high'],
+      'example/other': ['none', 'max'],
+      'example/review': ['low', 'high'],
+      'example/light': ['minimal', 'medium', 'high']
+    }
+    window.variantFail = false
     window.ready = mount({
-      readFile:async path=>{if(!(path in files))throw {code:'NOT_FOUND'};return {content:files[path]}},
-      writeFile:async (path,data)=>{files[path]=data;return {written:true}},
-      pickModel:async ()=>({providerID:'example',modelID:'test'})
+      readFile: async path => { if (!(path in files)) throw { code: 'NOT_FOUND' }; return { content: files[path] } },
+      writeFile: async (path, data) => { files[path] = data; return { written: true } },
+      pickModel: async () => ({ providerID: 'example', modelID: 'test' }),
+      serviceRequest: async ({ path, query }) => {
+        if (path !== '/variants') return { status: 404, body: '{}' }
+        if (variantFail) return { status: 503, body: JSON.stringify({ error: 'opencode unavailable' }) }
+        const model = query.model
+        return {
+          status: 200,
+          body: JSON.stringify({
+            model,
+            found: Object.prototype.hasOwnProperty.call(variantCatalog, model),
+            variants: variantCatalog[model] || []
+          })
+        }
+      }
     })
-    ready('/repo',true)`})
+    ready('/repo', true)`
+  await page.addScriptTag({ type: 'module', content: script })
+
   await page.waitForSelector('#target:enabled')
-  assert.equal(await page.getAttribute('#user','aria-pressed'),'true')
-  assert.equal(await page.innerText('#project'),'添加当前项目配置')
+  assert.equal(await page.getAttribute('#user', 'aria-pressed'), 'true')
+  assert.equal(await page.innerText('#project'), '添加当前项目配置')
   await page.click('#project')
-  await page.locator('summary').first().click()
-  await page.getByText('选择',{exact:true}).first().click()
-  await page.locator('#agents select').first().selectOption('high')
+  await page.locator('#agents details').first().locator('summary').click()
+  await page.locator('.choose-model').first().click()
+  await page.waitForSelector('#oceanus-variant option[value="high"]', { state: 'attached' })
+  assert.deepEqual(
+    await page.locator('#oceanus-variant option').evaluateAll(options => options.map(option => option.value)),
+    ['', 'low', 'high'],
+  )
+  await page.selectOption('#oceanus-variant', 'high')
+  assert.equal(await page.locator('#agent-back').count(), 0)
+  assert.equal(await page.locator('#agents details').first().evaluate(node => node.open), true)
+
+  // 切换项目后草稿隔离，返回原项目时恢复，不再跳转独立页面。
   await page.evaluate(`ready('/other', true)`)
-  await page.waitForSelector('#oceanus-model',{state:'attached'})
-  assert.equal(await page.getAttribute('#user','aria-pressed'),'true')
-  assert.equal(await page.inputValue('#oceanus-model'),'')
+  await page.waitForSelector('#target:enabled')
+  assert.equal(await page.getAttribute('#user', 'aria-pressed'), 'true')
+  assert.equal(await page.inputValue('#oceanus-model'), '')
   await page.evaluate(`ready('/repo', true)`)
+  await page.locator('#agents details').first().locator('summary').click()
+  await page.waitForSelector('#oceanus-model')
+  assert.equal(await page.inputValue('#oceanus-model'), 'example/test')
+  assert.equal(await page.inputValue('#oceanus-variant'), 'high')
   await page.click('#review')
   await page.click('#preview button')
   await page.waitForSelector('#status.ok')
   assert.deepEqual(await page.evaluate(`JSON.parse(files['.opencode/opencode-oceanus.jsonc'])`),
-    {agents:{oceanus:{model:'example/test',variant:'high'}}})
+    { agents: { oceanus: { model: 'example/test', variant: 'high' } } })
+
   await page.click('#user')
-  await page.locator('summary').first().click()
-  await page.fill('#oceanus-model','test/other')
+  await page.locator('#agents details').first().locator('summary').click()
+  await page.fill('#oceanus-model', 'test/other')
   await page.click('#review')
-  await page.evaluate(`files['~/.config/opencode/opencode-oceanus.jsonc']='{}'`)
+  await page.evaluate(`files['~/.config/opencode/opencode-oceanus.jsonc'] = '{}'`)
   await page.click('#preview button')
   await page.waitForSelector('#preview .error')
-  assert.equal(await page.evaluate(`files['~/.config/opencode/opencode-oceanus.jsonc']`),'{}')
+  assert.equal(await page.evaluate(`files['~/.config/opencode/opencode-oceanus.jsonc']`), '{}')
   await page.click('#discard')
-  await page.evaluate(`files['~/.config/opencode/opencode-oceanus.jsonc']=JSON.stringify({
-    preset:'fast',presets:{fast:{},strong:{oracle:{model:'example/review'}}}
+
+  // 已有预设：切换、编辑、激活与继承。
+  await page.evaluate(`files['~/.config/opencode/opencode-oceanus.jsonc'] = JSON.stringify({
+    preset: 'fast',
+    presets: { fast: {}, strong: { oracle: { model: 'example/review' } } }
   })`)
   await page.click('#reload')
-  await page.waitForSelector('#target option[value="preset:strong"]',{state:'attached'})
+  await page.waitForSelector('#target option[value="preset:strong"]', { state: 'attached' })
   await page.click('#project')
-  assert.equal(await page.inputValue('#target'),'preset:fast')
-  await page.selectOption('#target','preset:strong')
-  assert.equal(await page.isDisabled('#review'),true)
+  assert.equal(await page.inputValue('#target'), 'preset:fast')
+  await page.selectOption('#target', 'preset:strong')
+  assert.equal(await page.isDisabled('#review'), true)
   assert.match(await page.innerText('#preset'), /fast/)
-  assert.match(await page.innerText('#agents'),/example\/review/)
-  await page.locator('summary').filter({hasText:'oracle'}).click()
-  await page.fill('#oracle-variant','high')
+  assert.match(await page.innerText('#agents'), /example\/review/)
+  await page.locator('#agents details').filter({ hasText: 'oracle' }).locator('summary').click()
+  await page.waitForSelector('#oracle-variant option[value="high"]', { state: 'attached' })
+  await page.selectOption('#oracle-variant', 'high')
   await page.click('#activate')
   await page.click('#review')
-  assert.match(await page.innerText('#preview'),/example\/test/)
   await page.click('#preview button')
   await page.waitForSelector('#status.ok')
   const project = () => page.evaluate(`JSON.parse(files['.opencode/opencode-oceanus.jsonc'])`)
-  assert.deepEqual(await project(),{
-    agents:{oceanus:{model:'example/test',variant:'high'}},
-    preset:'strong',presets:{strong:{oracle:{variant:'high'}}}
+  assert.deepEqual(await project(), {
+    agents: { oceanus: { model: 'example/test', variant: 'high' } },
+    preset: 'strong',
+    presets: { strong: { oracle: { variant: 'high' } } }
   })
   await page.click('#inherit')
   await page.evaluate(`ready('/other', true)`)
   await page.waitForSelector('#target:enabled')
   await page.evaluate(`ready('/repo', true)`)
-  assert.equal(await page.isEnabled('#review'),true)
+  assert.equal(await page.isEnabled('#review'), true)
   await page.click('#review')
   await page.click('#preview button')
   await page.waitForSelector('#status.ok')
   assert.match(await page.innerText('#preset'), /fast/)
-  assert.equal(await page.inputValue('#target'),'preset:fast')
+  assert.equal(await page.inputValue('#target'), 'preset:fast')
+
+  // 新建预设后直接在当前页配置，实时思考级别随模型变化。
   await page.click('#user')
-  await page.selectOption('#target','new')
-  assert.equal(await page.isVisible('#name'),true)
+  await page.selectOption('#target', 'new')
+  assert.equal(await page.isVisible('#name'), true)
   await page.click('#review')
   assert.match(await page.innerText('#status'), /有效的预设名称/)
-  await page.fill('#name','fast')
+  await page.fill('#name', 'fast')
   await page.click('#review')
   assert.match(await page.innerText('#status'), /预设已存在/)
-  await page.fill('#name','轻量')
-  assert.equal(await page.inputValue('#target'),'new')
-  assert.deepEqual(await page.evaluate(`JSON.parse(files['~/.config/opencode/opencode-oceanus.jsonc'])`),{
-    preset:'fast',presets:{fast:{},strong:{oracle:{model:'example/review'}}}
+  await page.fill('#name', '轻量')
+  assert.equal(await page.inputValue('#target'), 'new')
+  assert.deepEqual(await page.evaluate(`JSON.parse(files['~/.config/opencode/opencode-oceanus.jsonc'])`), {
+    preset: 'fast',
+    presets: { fast: {}, strong: { oracle: { model: 'example/review' } } }
   })
-  await page.locator('summary').first().click()
-  await page.fill('#oceanus-model','example/light')
+  await page.locator('#agents details').first().locator('summary').click()
+  await page.fill('#oceanus-model', 'example/light')
+  await page.waitForSelector('#oceanus-variant option[value="high"]', { state: 'attached' })
+  await page.selectOption('#oceanus-variant', 'high')
   await page.evaluate(`ready('/other', true)`)
   await page.waitForSelector('#target:enabled')
   await page.evaluate(`ready('/repo', true)`)
-  assert.equal(await page.inputValue('#name'),'轻量')
-  assert.equal(await page.inputValue('#oceanus-model'),'example/light')
+  await page.locator('#agents details').first().locator('summary').click()
+  await page.waitForSelector('#oceanus-model')
+  assert.equal(await page.inputValue('#name'), '轻量')
+  assert.equal(await page.inputValue('#oceanus-model'), 'example/light')
+  assert.equal(await page.inputValue('#oceanus-variant'), 'high')
   await page.click('#activate')
   await page.click('#review')
   assert.match(await page.innerText('#preview'), /新建预设：轻量/)
   await page.click('#preview button')
   await page.waitForSelector('#status.ok')
-  assert.deepEqual(await page.evaluate(`JSON.parse(files['~/.config/opencode/opencode-oceanus.jsonc'])`),{
-    preset:'轻量',presets:{fast:{},strong:{oracle:{model:'example/review'}},轻量:{oceanus:{model:'example/light'}}}
+  assert.deepEqual(await page.evaluate(`JSON.parse(files['~/.config/opencode/opencode-oceanus.jsonc'])`), {
+    preset: '轻量',
+    presets: {
+      fast: {},
+      strong: { oracle: { model: 'example/review' } },
+      轻量: { oceanus: { model: 'example/light', variant: 'high' } }
+    }
   })
+
+  // 模型换到不提供 high 的模型时，实时列表会标记旧值不匹配。
+  await page.locator('#agents details').first().locator('summary').click()
+  await page.fill('#oceanus-model', 'example/other')
+  await page.waitForSelector('#oceanus-variant option[value="none"]', { state: 'attached' })
+  assert.match(await page.locator('#agents details').first().locator('.variant-status').innerText(), /不在该模型的实时变体中/)
+  assert.match(await page.locator('#oceanus-variant option:checked').innerText(), /当前模型未列出/)
+  await page.click('#discard')
+
+  // 扩展服务不可用时不回退为固定预设列表。
+  await page.locator('#agents details').first().locator('summary').click()
+  await page.evaluate(`variantFail = true`)
+  await page.fill('#oceanus-model', 'example/test')
+  await page.locator('.variant-refresh').first().click()
+  await page.waitForFunction(() => document.querySelector('.variant-status')?.textContent?.includes('无法读取'))
+  assert.deepEqual(
+    await page.locator('#oceanus-variant option').evaluateAll(options => options.map(option => option.value)),
+    ['', 'high'],
+  )
+  await page.evaluate(`variantFail = false; ready('/repo', true);`)
+  await page.click('#discard')
+
   await page.click('#delete')
-  assert.match(await page.innerText('#pending'),/待删除/)
+  assert.match(await page.innerText('#pending'), /待删除/)
   await page.click('#delete')
-  assert.equal(await page.isDisabled('#review'),true)
+  assert.equal(await page.isDisabled('#review'), true)
   await page.click('#delete')
   await page.click('#review')
-  assert.match(await page.innerText('#preview'),/确认删除用户配置/)
-  assert.match(await page.innerText('#preview'),/本层当前预设选择也将清除/)
+  assert.match(await page.innerText('#preview'), /确认删除用户配置/)
+  assert.match(await page.innerText('#preview'), /本层当前预设选择也将清除/)
   await page.click('#preview button')
   await page.waitForSelector('#status.ok')
-  assert.deepEqual(await page.evaluate(`JSON.parse(files['~/.config/opencode/opencode-oceanus.jsonc'])`),{
-    presets:{fast:{},strong:{oracle:{model:'example/review'}}}
+  assert.deepEqual(await page.evaluate(`JSON.parse(files['~/.config/opencode/opencode-oceanus.jsonc'])`), {
+    presets: { fast: {}, strong: { oracle: { model: 'example/review' } } }
   })
   await page.click('#project')
-  await page.selectOption('#target','preset:strong')
+  await page.selectOption('#target', 'preset:strong')
   await page.click('#delete')
   await page.click('#review')
-  assert.match(await page.innerText('#preview'),/用户级同名预设仍然保留/)
+  assert.match(await page.innerText('#preview'), /用户级同名预设仍然保留/)
   await page.click('#preview button')
   await page.waitForSelector('#status.ok')
-  assert.equal(await page.locator('#delete').isVisible(),false)
+  assert.equal(await page.locator('#delete').isVisible(), false)
+  assert.equal(await page.locator('#agents details').first().locator('summary').getAttribute('role'), null)
   assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth))
-  console.log('浏览器模拟宿主：模型选择、草稿隔离、保存冲突、预设切换、恢复继承、新建与窄屏检查通过')
-} finally { await browser.close() }
+  console.log('浏览器模拟宿主：内联编辑、实时思考级别、草稿隔离、冲突、预设新建/切换/继承/删除与窄屏检查通过')
+} finally {
+  await browser.close()
+}

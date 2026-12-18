@@ -13,7 +13,7 @@ small,.sub,label{color:var(--oc-muted);font-size:.88em}
 p{margin:6px 0;overflow-wrap:anywhere}
 button,input,select{font:inherit;color:inherit;background:transparent;border:1px solid var(--oc-border);border-radius:7px;padding:6px 10px;min-width:0}
 select,option{background:var(--oc-bg);color:var(--oc-fg)}
-select{max-width:46%}
+.line select{flex:1;width:100%;max-width:none;background:var(--oc-bg)}
 button,summary{cursor:pointer}
 button:hover,summary:hover{background:var(--oc-hover)}
 button:disabled{opacity:.5;cursor:default}
@@ -40,6 +40,7 @@ details[open] summary:after{transform:rotate(90deg)}
 .editor,#preview{background:var(--oc-muted-surface);border-radius:10px;padding:12px;margin:0 0 12px}
 .editor label{display:block;margin:8px 0 4px}
 input{flex:1;width:100%;background:var(--oc-bg)}
+#agents select{flex:1;max-width:none;width:100%;background:var(--oc-bg)}
 .controls{margin-top:10px;flex-wrap:wrap;justify-content:flex-end}
 .warn{color:var(--oc-warning-text)}
 .danger{color:var(--oc-error-text)}

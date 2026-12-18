@@ -89,3 +89,11 @@ test('仅删除本层定义并保护项目引用', async () => {
   expect(files.user.config.agents).toEqual({fixer:{model:'x/y'}})
   expect(() => applyEdit(files,{scope:'user',target:'other',remove:true,changes:[{agent:'oracle',field:'model',value:'a/b'}]})).toThrow()
 })
+
+test('模型编辑保留 Oceanus 文件中已有的提示词字段', async () => {
+  const files = await load(async path => path.startsWith('~') ? {content:
+    '{"presets":{"自定义":{"oracle":{"model":"a/b","prompt":"保留提示词","orchestratorPrompt":"附加"}}}}'} : missing(), '/repo')
+  files.user = applyEdit(files,{scope:'user',target:'自定义',changes:[{agent:'oracle',field:'variant',value:'high'}]})
+  const oracle = files.user.config.presets?.自定义.oracle as Record<string, unknown>
+  expect(oracle).toEqual({model:'a/b',variant:'high',prompt:'保留提示词',orchestratorPrompt:'附加'})
+})
