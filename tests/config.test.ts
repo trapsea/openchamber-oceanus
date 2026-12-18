@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test'
-import { load, resolve, applyEdit, assertFresh, decode, presetNames, selected, type Change, type Files } from '../panel/config'
+import { load, resolve, applyEdit, assertFresh, decode, presetNames, selected, configuredPrompt, type Change, type Files } from '../panel/config'
 
 const missing = () => { throw { code: 'NOT_FOUND' } }
 const patch = (project: Files['project'], changes: Change[]) =>
@@ -96,4 +96,25 @@ test('模型编辑保留 Oceanus 文件中已有的提示词字段', async () =>
   files.user = applyEdit(files,{scope:'user',target:'自定义',changes:[{agent:'oracle',field:'variant',value:'high'}]})
   const oracle = files.user.config.presets?.自定义.oracle as Record<string, unknown>
   expect(oracle).toEqual({model:'a/b',variant:'high',prompt:'保留提示词',orchestratorPrompt:'附加'})
+})
+
+test('提示词覆盖按原文保存、清除，并按层级解析继承值', async () => {
+  const files = await load(async path => path.startsWith('~') ? {content:
+    '{"presets":{"base":{"oracle":{"prompt":"用户预设提示词","orchestratorPrompt":"用户附加"}}}}'} : missing(), '/repo')
+  const edit = {scope:'project' as const,target:'base',changes:[]}
+  expect(configuredPrompt(files,'oracle','prompt',edit)).toEqual({value:'用户预设提示词',source:'用户预设'})
+  expect(configuredPrompt(files,'oracle','orchestratorPrompt',edit)).toEqual({value:'用户附加',source:'用户预设'})
+  files.project = applyEdit(files,{scope:'project',target:'base',changes:[
+    {agent:'oracle',field:'prompt',value:'第一行\n  第二行'},
+    {agent:'oracle',field:'orchestratorPrompt',value:'项目附加'},
+  ]})
+  expect(files.project.config.presets?.base.oracle).toEqual({prompt:'第一行\n  第二行',orchestratorPrompt:'项目附加'})
+  expect(configuredPrompt(files,'oracle','prompt',edit)).toEqual({value:'第一行\n  第二行',source:'项目预设'})
+  files.project = applyEdit(files,{scope:'project',target:'base',changes:[
+    {agent:'oracle',field:'prompt'},
+    {agent:'oracle',field:'orchestratorPrompt'},
+  ]})
+  expect(files.project.config.presets?.base.oracle).toEqual({})
+  expect(configuredPrompt(files,'oracle','prompt',edit).value).toBe('用户预设提示词')
+  expect(() => applyEdit(files,{scope:'project',target:'base',changes:[{agent:'oracle',field:'prompt',value:'   '}]})).toThrow()
 })

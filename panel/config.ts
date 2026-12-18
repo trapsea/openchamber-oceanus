@@ -6,10 +6,10 @@ export const roles = {
   observer: '视觉分析', designer: '界面设计', fixer: '代码修复'
 }
 export type Scope = 'project' | 'user'
-export type Field = 'model' | 'variant'
-export const fields: Field[] = ['model', 'variant']
+export type Field = 'model' | 'variant' | 'prompt' | 'orchestratorPrompt'
+export const fields: Field[] = ['model', 'variant', 'prompt', 'orchestratorPrompt']
 type Model = string | (string | { id: string; variant?: string })[]
-type Override = { model?: Model; variant?: string }
+type Override = { model?: Model; variant?: string; prompt?: string; orchestratorPrompt?: string }
 type Agents = Record<string, Override>
 type Config = { agents?: Agents; preset?: string; presets?: Record<string, Agents>; disabled_agents?: string[] }
 export type Files = Record<Scope, { path: string; text: string | null; config: Config }>
@@ -39,6 +39,8 @@ const object = (x: unknown) => typeof x === 'object' && x !== null && !Array.isA
 function validAgents(agents: Agents) {
   return object(agents) && Object.values(agents).every(a =>
     object(a) && (a.variant === undefined || typeof a.variant === 'string') &&
+    (a.prompt === undefined || typeof a.prompt === 'string') &&
+    (a.orchestratorPrompt === undefined || typeof a.orchestratorPrompt === 'string') &&
     (a.model === undefined || typeof a.model === 'string' ||
       (Array.isArray(a.model) && a.model.length && a.model.every(m =>
         typeof m === 'string' || (object(m) && typeof m.id === 'string')))))
@@ -118,6 +120,22 @@ export function resolve(files: Files, agent: string, edit?: Edit) {
   }
 }
 
+export function configuredPrompt(files: Files, agent: string, field: 'prompt' | 'orchestratorPrompt', edit: Edit, includeLocal = true) {
+  const u = files.user.config, p = files.project.config
+  const preset = edit.create ? undefined : edit.target ?? selected(files, 'project')
+  const layers = edit.target || edit.create
+    ? [['项目预设', edit.scope === 'project' && preset ? p.presets?.[preset]?.[agent] : undefined],
+       ['用户预设', preset ? u.presets?.[preset]?.[agent] : undefined]] as const
+    : [['项目覆盖', p.agents?.[agent]], ['用户覆盖', u.agents?.[agent]],
+       ['项目预设', preset ? p.presets?.[preset]?.[agent] : undefined],
+       ['用户预设', preset ? u.presets?.[preset]?.[agent] : undefined]] as const
+  const localSource = edit.target || edit.create
+    ? (edit.scope === 'project' ? '项目预设' : '用户预设')
+    : (edit.scope === 'project' ? '项目覆盖' : '用户覆盖')
+  const found = layers.find(([source, value]) => (includeLocal || source !== localSource) && value?.[field] !== undefined)
+  return { value: found?.[1]?.[field] ?? '', source: found?.[0] ?? '默认/未配置' }
+}
+
 export function applyEdit(files: Files, edit: Edit) {
   const { scope, target, create, remove, active, changes } = edit
   const file = files[scope]
@@ -157,6 +175,8 @@ export function applyEdit(files: Files, edit: Edit) {
     if (value !== undefined && (field === 'model' || field === 'variant') &&
         !(field === 'model' ? /^[^\s/#]+\/[^\s#]+(#[^\s#]+)?$/ : /^[^\s#]+$/).test(value))
       throw Error(`${agent}：${field === 'model' ? '请输入 provider/model 或 provider/model#variant' : '变体不能包含空格或 #'}`)
+    if (value !== undefined && (field === 'prompt' || field === 'orchestratorPrompt') && !value.trim())
+      throw Error(`${agent}：提示词不能为空`)
     write([...prefix, agent, field], value)
   }
   if (active !== undefined) write(['preset'], active ?? undefined)

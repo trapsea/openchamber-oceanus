@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test'
-import { parseCatalog, variantsFor } from '../service/catalog'
+import { parseAgentPrompts, parseCatalog, variantsFor } from '../service/catalog'
 
 test('解析实时模型列表并按模型提取变体', () => {
   const catalog = parseCatalog(JSON.stringify({
@@ -20,4 +20,19 @@ test('解析实时模型列表并按模型提取变体', () => {
   expect(variantsFor(catalog, 'example/missing')).toEqual({ found: false, variants: [] })
   expect(() => parseCatalog('not json')).toThrow()
   expect(() => parseCatalog('{}')).toThrow()
+})
+
+test('只提取 Oceanus 的九个 Agent 运行时提示词', () => {
+  const prompts = parseAgentPrompts(JSON.stringify({
+    data: [
+      { id: 'oceanus', system: 'oceanus prompt' },
+      { id: 'oracle', system: 'oracle prompt' },
+      { id: 'explorer', system: 'explorer prompt' },
+      { id: 'general', system: 'ignored' },
+      { id: 'fixer', system: 42 },
+    ],
+  }))
+  expect(prompts).toEqual({ oceanus: 'oceanus prompt', oracle: 'oracle prompt', explorer: 'explorer prompt' })
+  expect(() => parseAgentPrompts('bad json')).toThrow()
+  expect(() => parseAgentPrompts('{}')).toThrow()
 })

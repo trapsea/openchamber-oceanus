@@ -23,10 +23,21 @@ const port = await freePort()
 let child: ReturnType<typeof spawn> | undefined
 try {
   const fakeScript = `#!/bin/sh
-printf '%s' '{"location":{"directory":"/repo"},"data":[
-  {"providerID":"example","modelID":"test","variants":[{"id":"low"},{"id":"high"},{"id":"low"}]},
-  {"providerID":"example","modelID":"plain","variants":[]}
-]}'
+case "$*" in
+  *agent.list*)
+    printf '%s' '{"location":{"directory":"/repo"},"data":[
+      {"id":"oceanus","system":"OCEANUS PROMPT"},
+      {"id":"oracle","system":"ORACLE PROMPT"},
+      {"id":"general","system":"IGNORED PROMPT"}
+    ]}'
+    ;;
+  *)
+    printf '%s' '{"location":{"directory":"/repo"},"data":[
+      {"providerID":"example","modelID":"test","variants":[{"id":"low"},{"id":"high"},{"id":"low"}]},
+      {"providerID":"example","modelID":"plain","variants":[]}
+    ]}'
+    ;;
+esac
 `
   writeFileSync(join(fakeBin, 'opencode'), fakeScript)
   chmodSync(join(fakeBin, 'opencode'), 0o755)
@@ -84,7 +95,15 @@ printf '%s' '{"location":{"directory":"/repo"},"data":[
   })
   assert.equal(badModel.status, 400)
 
-  console.log('实时思考级别扩展服务：健康检查、鉴权、模型变体读取与参数校验通过')
+  const prompts = await fetch(`${base}/prompts?directory=${encodeURIComponent(project)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  assert.equal(prompts.status, 200)
+  assert.deepEqual(await prompts.json(), {
+    prompts: { oceanus: 'OCEANUS PROMPT', oracle: 'ORACLE PROMPT' },
+  })
+
+  console.log('扩展服务：健康检查、鉴权、模型变体与运行时提示词读取通过')
 } finally {
   if (child && child.exitCode === null) {
     child.kill('SIGTERM')

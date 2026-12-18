@@ -20,11 +20,20 @@ try {
       'example/light': ['minimal', 'medium', 'high']
     }
     window.variantFail = false
+    window.agentPrompts = {
+      oceanus: 'OCEANUS RUNTIME PROMPT',
+      oracle: 'ORACLE RUNTIME PROMPT'
+    }
+    window.clipboard = ''
     window.ready = mount({
       readFile: async path => { if (!(path in files)) throw { code: 'NOT_FOUND' }; return { content: files[path] } },
       writeFile: async (path, data) => { files[path] = data; return { written: true } },
       pickModel: async () => ({ providerID: 'example', modelID: 'test' }),
+      writeClipboard: async value => { window.clipboard = value },
       serviceRequest: async ({ path, query }) => {
+        if (path === '/prompts') {
+          return { status: 200, body: JSON.stringify({ prompts: window.agentPrompts }) }
+        }
         if (path !== '/variants') return { status: 404, body: '{}' }
         if (variantFail) return { status: 503, body: JSON.stringify({ error: 'opencode unavailable' }) }
         const model = query.model
@@ -45,7 +54,7 @@ try {
   assert.equal(await page.getAttribute('#user', 'aria-pressed'), 'true')
   assert.equal(await page.innerText('#project'), '添加当前项目配置')
   await page.click('#project')
-  await page.locator('#agents details').first().locator('summary').click()
+  await page.locator('.agent-card').first().locator('summary').first().click()
   await page.locator('.choose-model').first().click()
   await page.waitForSelector('#oceanus-variant option[value="high"]', { state: 'attached' })
   assert.deepEqual(
@@ -54,7 +63,7 @@ try {
   )
   await page.selectOption('#oceanus-variant', 'high')
   assert.equal(await page.locator('#agent-back').count(), 0)
-  assert.equal(await page.locator('#agents details').first().evaluate(node => node.open), true)
+  assert.equal(await page.locator('.agent-card').first().evaluate(node => node.open), true)
 
   // 切换项目后草稿隔离，返回原项目时恢复，不再跳转独立页面。
   await page.evaluate(`ready('/other', true)`)
@@ -62,7 +71,7 @@ try {
   assert.equal(await page.getAttribute('#user', 'aria-pressed'), 'true')
   assert.equal(await page.inputValue('#oceanus-model'), '')
   await page.evaluate(`ready('/repo', true)`)
-  await page.locator('#agents details').first().locator('summary').click()
+  await page.locator('.agent-card').first().locator('summary').first().click()
   await page.waitForSelector('#oceanus-model')
   assert.equal(await page.inputValue('#oceanus-model'), 'example/test')
   assert.equal(await page.inputValue('#oceanus-variant'), 'high')
@@ -71,9 +80,42 @@ try {
   await page.waitForSelector('#status.ok')
   assert.deepEqual(await page.evaluate(`JSON.parse(files['.opencode/opencode-oceanus.jsonc'])`),
     { agents: { oceanus: { model: 'example/test', variant: 'high' } } })
+  const project = () => page.evaluate(`JSON.parse(files['.opencode/opencode-oceanus.jsonc'])`)
+
+  // 提示词标签：读取运行时提示词、复制、编辑覆盖、保存与恢复继承。
+  await page.locator('.agent-card').first().locator('summary').first().click()
+  await page.locator('.agent-card').first().locator('.agent-tab[data-tab="prompt"]').click()
+  await page.waitForFunction(() => (document.querySelector('#oceanus-prompt') as HTMLTextAreaElement)?.value === 'OCEANUS RUNTIME PROMPT')
+  assert.match(await page.locator('.agent-card').first().locator('.prompt-status').innerText(), /当前运行时提示词/)
+  assert.match(await page.locator('.agent-card').first().locator('.prompt-pre').textContent(), /OCEANUS RUNTIME PROMPT/)
+  await page.locator('.agent-card').first().locator('.copy-prompt').click()
+  await page.waitForFunction(() => window.clipboard === 'OCEANUS RUNTIME PROMPT')
+  await page.fill('#oceanus-prompt', 'CUSTOM OCEANUS PROMPT')
+  assert.match(await page.locator('.agent-card').first().locator('.prompt-source').innerText(), /本层覆盖/)
+  await page.click('#review')
+  assert.match(await page.innerText('#preview'), /新增覆盖/)
+  await page.click('#preview button')
+  await page.waitForSelector('#status.ok')
+  assert.deepEqual(await project(), {
+    agents: { oceanus: { model: 'example/test', variant: 'high', prompt: 'CUSTOM OCEANUS PROMPT' } }
+  })
+  await page.locator('.agent-card').first().locator('summary').first().click()
+  await page.locator('.agent-card').first().locator('.agent-tab[data-tab="prompt"]').click()
+  assert.equal(await page.inputValue('#oceanus-prompt'), 'CUSTOM OCEANUS PROMPT')
+  assert.equal(await page.locator('.agent-card').first().locator('.reset-prompt').innerText(), '恢复默认提示词')
+  await page.locator('.agent-card').first().locator('.reset-prompt').click()
+  assert.match(await page.locator('.agent-card').first().locator('.prompt-source').innerText(), /恢复默认/)
+  await page.click('#review')
+  assert.match(await page.innerText('#preview'), /恢复默认（清除本层覆盖）/)
+  assert.match(await page.innerText('#preview'), /保存并重新加载 Oceanus \/ OpenCode 后恢复默认系统提示词/)
+  await page.click('#preview button')
+  await page.waitForSelector('#status.ok')
+  assert.deepEqual(await project(), {
+    agents: { oceanus: { model: 'example/test', variant: 'high' } }
+  })
 
   await page.click('#user')
-  await page.locator('#agents details').first().locator('summary').click()
+  await page.locator('.agent-card').first().locator('summary').first().click()
   await page.fill('#oceanus-model', 'test/other')
   await page.click('#review')
   await page.evaluate(`files['~/.config/opencode/opencode-oceanus.jsonc'] = '{}'`)
@@ -95,14 +137,13 @@ try {
   assert.equal(await page.isDisabled('#review'), true)
   assert.match(await page.innerText('#preset'), /fast/)
   assert.match(await page.innerText('#agents'), /example\/review/)
-  await page.locator('#agents details').filter({ hasText: 'oracle' }).locator('summary').click()
+  await page.locator('.agent-card').filter({ hasText: 'oracle' }).first().locator('summary').first().click()
   await page.waitForSelector('#oracle-variant option[value="high"]', { state: 'attached' })
   await page.selectOption('#oracle-variant', 'high')
   await page.click('#activate')
   await page.click('#review')
   await page.click('#preview button')
   await page.waitForSelector('#status.ok')
-  const project = () => page.evaluate(`JSON.parse(files['.opencode/opencode-oceanus.jsonc'])`)
   assert.deepEqual(await project(), {
     agents: { oceanus: { model: 'example/test', variant: 'high' } },
     preset: 'strong',
@@ -134,14 +175,14 @@ try {
     preset: 'fast',
     presets: { fast: {}, strong: { oracle: { model: 'example/review' } } }
   })
-  await page.locator('#agents details').first().locator('summary').click()
+  await page.locator('.agent-card').first().locator('summary').first().click()
   await page.fill('#oceanus-model', 'example/light')
   await page.waitForSelector('#oceanus-variant option[value="high"]', { state: 'attached' })
   await page.selectOption('#oceanus-variant', 'high')
   await page.evaluate(`ready('/other', true)`)
   await page.waitForSelector('#target:enabled')
   await page.evaluate(`ready('/repo', true)`)
-  await page.locator('#agents details').first().locator('summary').click()
+  await page.locator('.agent-card').first().locator('summary').first().click()
   await page.waitForSelector('#oceanus-model')
   assert.equal(await page.inputValue('#name'), '轻量')
   assert.equal(await page.inputValue('#oceanus-model'), 'example/light')
@@ -161,15 +202,15 @@ try {
   })
 
   // 模型换到不提供 high 的模型时，实时列表会标记旧值不匹配。
-  await page.locator('#agents details').first().locator('summary').click()
+  await page.locator('.agent-card').first().locator('summary').first().click()
   await page.fill('#oceanus-model', 'example/other')
   await page.waitForSelector('#oceanus-variant option[value="none"]', { state: 'attached' })
-  assert.match(await page.locator('#agents details').first().locator('.variant-status').innerText(), /不在该模型的实时变体中/)
+  assert.match(await page.locator('.agent-card').first().locator('.variant-status').innerText(), /不在该模型的实时变体中/)
   assert.match(await page.locator('#oceanus-variant option:checked').innerText(), /当前模型未列出/)
   await page.click('#discard')
 
   // 扩展服务不可用时不回退为固定预设列表。
-  await page.locator('#agents details').first().locator('summary').click()
+  await page.locator('.agent-card').first().locator('summary').first().click()
   await page.evaluate(`variantFail = true`)
   await page.fill('#oceanus-model', 'example/test')
   await page.locator('.variant-refresh').first().click()
@@ -202,9 +243,9 @@ try {
   await page.click('#preview button')
   await page.waitForSelector('#status.ok')
   assert.equal(await page.locator('#delete').isVisible(), false)
-  assert.equal(await page.locator('#agents details').first().locator('summary').getAttribute('role'), null)
+  assert.equal(await page.locator('.agent-card').first().locator('summary').first().getAttribute('role'), null)
   assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth))
-  console.log('浏览器模拟宿主：内联编辑、实时思考级别、草稿隔离、冲突、预设新建/切换/继承/删除与窄屏检查通过')
+  console.log('浏览器模拟宿主：内联编辑、实时思考级别、提示词读取/复制/覆盖/恢复、草稿隔离、冲突、预设新建/切换/继承/删除与窄屏检查通过')
 } finally {
   await browser.close()
 }

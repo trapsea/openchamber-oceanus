@@ -6,6 +6,17 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
 // service/catalog.ts
+var OCEANUS_AGENT_NAMES = [
+  "oceanus",
+  "sisyphus",
+  "prometheus",
+  "explorer",
+  "librarian",
+  "oracle",
+  "designer",
+  "fixer",
+  "observer"
+];
 function parseCatalog(stdout) {
   let parsed;
   try {
@@ -40,17 +51,42 @@ function variantsFor(catalog, model) {
     return { found: false, variants: [] };
   return { found: true, variants: catalog[normalized] };
 }
+function parseAgentPrompts(stdout) {
+  let parsed;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    throw new Error("OpenCode Agent 列表返回了无法解析的内容");
+  }
+  const rows = parsed?.data;
+  if (!Array.isArray(rows))
+    throw new Error("OpenCode Agent 列表格式不符合预期");
+  const prompts = {};
+  for (const row of rows) {
+    if (!row || typeof row !== "object")
+      continue;
+    const entry = row;
+    const name = typeof entry.id === "string" ? entry.id : typeof entry.name === "string" ? entry.name : "";
+    if (!OCEANUS_AGENT_NAMES.includes(name))
+      continue;
+    if (typeof entry.system !== "string")
+      continue;
+    prompts[name] = entry.system;
+  }
+  return prompts;
+}
 
 // service/main.ts
 var port = Number(process.env.OPENCHAMBER_SERVICE_PORT);
 var token = process.env.OPENCHAMBER_SERVICE_TOKEN ?? "";
-var catalogCache = new Map;
+var modelCache = new Map;
+var promptCache = new Map;
 var CACHE_MS = 3000;
-function runOpenCode(binary, directory) {
+function runOpenCode(binary, operation, directory) {
   const args = ["api"];
   if (directory)
     args.push("--param", `location[directory]=${directory}`);
-  args.push("model.list");
+  args.push(operation);
   return new Promise((resolve, reject) => {
     execFile(binary, args, {
       ...directory && existsSync(directory) ? { cwd: directory } : {},
@@ -69,25 +105,35 @@ function runOpenCode(binary, directory) {
     });
   });
 }
-async function loadCatalog(directory, fresh) {
-  const key = directory ?? "";
-  const cached = catalogCache.get(key);
-  if (!fresh && cached && Date.now() - cached.at < CACHE_MS)
-    return cached.models;
-  let output;
+async function runApi(operation, directory) {
   try {
-    output = await runOpenCode("opencode", directory);
+    return await runOpenCode("opencode", operation, directory);
   } catch (error) {
     if (error.code !== "ENOENT")
       throw error;
     const fallback = join(homedir(), ".opencode", "bin", "opencode");
     if (!existsSync(fallback))
-      throw new Error("未找到 opencode 命令，无法读取实时模型列表");
-    output = await runOpenCode(fallback, directory);
+      throw new Error("未找到 opencode 命令，无法读取实时信息");
+    return await runOpenCode(fallback, operation, directory);
   }
-  const models = parseCatalog(output);
-  catalogCache.set(key, { at: Date.now(), models });
+}
+async function loadModels(directory, fresh) {
+  const key = directory ?? "";
+  const cached = modelCache.get(key);
+  if (!fresh && cached && Date.now() - cached.at < CACHE_MS)
+    return cached.models;
+  const models = parseCatalog(await runApi("model.list", directory));
+  modelCache.set(key, { at: Date.now(), models });
   return models;
+}
+async function loadPrompts(directory, fresh) {
+  const key = directory ?? "";
+  const cached = promptCache.get(key);
+  if (!fresh && cached && Date.now() - cached.at < CACHE_MS)
+    return cached.prompts;
+  const prompts = parseAgentPrompts(await runApi("agent.list", directory));
+  promptCache.set(key, { at: Date.now(), prompts });
+  return prompts;
 }
 function send(res, status, body) {
   res.writeHead(status, {
@@ -104,20 +150,23 @@ async function handle(req, res) {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   if (url.pathname === "/health")
     return send(res, 200, { ok: true });
-  if (url.pathname !== "/variants")
+  if (url.pathname !== "/variants" && url.pathname !== "/prompts")
     return send(res, 404, { error: "未知接口" });
   const directory = url.searchParams.get("directory")?.trim() || undefined;
-  const model = url.searchParams.get("model")?.trim() || "";
   if (directory && (directory.length > 4096 || directory.includes("\x00") || !isAbsolute(directory))) {
     return send(res, 400, { error: "无效的项目目录" });
   }
-  if (!model || model.length > 512 || model.includes("\x00") || !model.includes("/")) {
-    return send(res, 400, { error: "需要 provider/model" });
-  }
+  const fresh = url.searchParams.get("fresh") === "1";
   try {
-    const fresh = url.searchParams.get("fresh") === "1";
-    const catalog = await loadCatalog(directory, fresh);
-    return send(res, 200, { model, ...variantsFor(catalog, model) });
+    if (url.pathname === "/prompts") {
+      return send(res, 200, { prompts: await loadPrompts(directory, fresh) });
+    }
+    const model = url.searchParams.get("model")?.trim() || "";
+    if (!model || model.length > 512 || model.includes("\x00") || !model.includes("/")) {
+      return send(res, 400, { error: "需要 provider/model" });
+    }
+    const models = await loadModels(directory, fresh);
+    return send(res, 200, { model, ...variantsFor(models, model) });
   } catch (error) {
     const err = error;
     const status = err.killed ? 504 : err.code === "ENOENT" ? 503 : 502;

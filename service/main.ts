@@ -3,19 +3,20 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
-import { parseCatalog, variantsFor, type ModelCatalog } from './catalog'
+import { parseAgentPrompts, parseCatalog, variantsFor, type ModelCatalog } from './catalog'
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT)
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN ?? ''
-const catalogCache = new Map<string, { at: number; models: ModelCatalog }>()
+const modelCache = new Map<string, { at: number; models: ModelCatalog }>()
+const promptCache = new Map<string, { at: number; prompts: Record<string, string> }>()
 const CACHE_MS = 3000
 
 type RunError = Error & { code?: string; killed?: boolean }
 
-function runOpenCode(binary: string, directory: string | undefined): Promise<string> {
+function runOpenCode(binary: string, operation: string, directory: string | undefined): Promise<string> {
   const args = ['api']
   if (directory) args.push('--param', `location[directory]=${directory}`)
-  args.push('model.list')
+  args.push(operation)
   return new Promise((resolve, reject) => {
     execFile(
       binary,
@@ -39,22 +40,33 @@ function runOpenCode(binary: string, directory: string | undefined): Promise<str
   })
 }
 
-async function loadCatalog(directory: string | undefined, fresh: boolean) {
-  const key = directory ?? ''
-  const cached = catalogCache.get(key)
-  if (!fresh && cached && Date.now() - cached.at < CACHE_MS) return cached.models
-  let output: string
+async function runApi(operation: string, directory: string | undefined): Promise<string> {
   try {
-    output = await runOpenCode('opencode', directory)
+    return await runOpenCode('opencode', operation, directory)
   } catch (error) {
     if ((error as RunError).code !== 'ENOENT') throw error
     const fallback = join(homedir(), '.opencode', 'bin', 'opencode')
-    if (!existsSync(fallback)) throw new Error('未找到 opencode 命令，无法读取实时模型列表')
-    output = await runOpenCode(fallback, directory)
+    if (!existsSync(fallback)) throw new Error('未找到 opencode 命令，无法读取实时信息')
+    return await runOpenCode(fallback, operation, directory)
   }
-  const models = parseCatalog(output)
-  catalogCache.set(key, { at: Date.now(), models })
+}
+
+async function loadModels(directory: string | undefined, fresh: boolean) {
+  const key = directory ?? ''
+  const cached = modelCache.get(key)
+  if (!fresh && cached && Date.now() - cached.at < CACHE_MS) return cached.models
+  const models = parseCatalog(await runApi('model.list', directory))
+  modelCache.set(key, { at: Date.now(), models })
   return models
+}
+
+async function loadPrompts(directory: string | undefined, fresh: boolean) {
+  const key = directory ?? ''
+  const cached = promptCache.get(key)
+  if (!fresh && cached && Date.now() - cached.at < CACHE_MS) return cached.prompts
+  const prompts = parseAgentPrompts(await runApi('agent.list', directory))
+  promptCache.set(key, { at: Date.now(), prompts })
+  return prompts
 }
 
 function send(res: ServerResponse, status: number, body: unknown) {
@@ -70,19 +82,22 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   if (!token || req.headers.authorization !== `Bearer ${token}`) return send(res, 401, { error: '未授权' })
   const url = new URL(req.url ?? '/', 'http://127.0.0.1')
   if (url.pathname === '/health') return send(res, 200, { ok: true })
-  if (url.pathname !== '/variants') return send(res, 404, { error: '未知接口' })
+  if (url.pathname !== '/variants' && url.pathname !== '/prompts') return send(res, 404, { error: '未知接口' })
   const directory = url.searchParams.get('directory')?.trim() || undefined
-  const model = url.searchParams.get('model')?.trim() || ''
   if (directory && (directory.length > 4096 || directory.includes('\0') || !isAbsolute(directory))) {
     return send(res, 400, { error: '无效的项目目录' })
   }
-  if (!model || model.length > 512 || model.includes('\0') || !model.includes('/')) {
-    return send(res, 400, { error: '需要 provider/model' })
-  }
+  const fresh = url.searchParams.get('fresh') === '1'
   try {
-    const fresh = url.searchParams.get('fresh') === '1'
-    const catalog = await loadCatalog(directory, fresh)
-    return send(res, 200, { model, ...variantsFor(catalog, model) })
+    if (url.pathname === '/prompts') {
+      return send(res, 200, { prompts: await loadPrompts(directory, fresh) })
+    }
+    const model = url.searchParams.get('model')?.trim() || ''
+    if (!model || model.length > 512 || model.includes('\0') || !model.includes('/')) {
+      return send(res, 400, { error: '需要 provider/model' })
+    }
+    const models = await loadModels(directory, fresh)
+    return send(res, 200, { model, ...variantsFor(models, model) })
   } catch (error) {
     const err = error as RunError
     const status = err.killed ? 504 : err.code === 'ENOENT' ? 503 : 502
