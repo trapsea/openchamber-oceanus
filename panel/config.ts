@@ -8,10 +8,38 @@ export const roles = {
 export type Scope = 'project' | 'user'
 export type Field = 'model' | 'variant' | 'prompt' | 'orchestratorPrompt'
 export const fields: Field[] = ['model', 'variant', 'prompt', 'orchestratorPrompt']
+export const workflowFeatures = [
+  { id: 'sdd', label: 'SDD', description: '文档驱动落盘（spec/plan/progress/review）' },
+  { id: 'tdd', label: 'TDD', description: '测试先行（RED → GREEN → REFACTOR）' },
+  { id: 'review_loop', label: 'Review 循环', description: 'Review 发现 BLOCKER 后自动修复并复审（最多 3 轮）' },
+  { id: 'browser_verify', label: '浏览器验证', description: '前端任务执行 browser_verify' },
+] as const
+export type WorkflowFeatureId = (typeof workflowFeatures)[number]['id']
+export const workflowPolicies = ['ask', 'on', 'off'] as const
+export type WorkflowPolicy = (typeof workflowPolicies)[number]
+export const builtinWorkflowStages = [
+  { id: 'intake', name: 'Intake', description: '收集需求、复杂度与执行配置' },
+  { id: 'discuss', name: 'Discuss', description: '补齐事实、比较方案并取得方向批准' },
+  { id: 'plan', name: 'Plan', description: '映射文件、依赖、验证命令与计划' },
+  { id: 'execute', name: 'Execute', description: '按依赖实现并逐项验证' },
+  { id: 'review', name: 'Review', description: '审查 diff、影响面、验收与证据' },
+  { id: 'finish', name: 'Finish', description: '只读汇总交付状态与残余风险' },
+] as const
+export type BuiltinWorkflowStageId = (typeof builtinWorkflowStages)[number]['id']
+export type WorkflowCustomStage = { id: string; name: string; description?: string; instructions: string; output?: string }
+export type WorkflowStage = BuiltinWorkflowStageId | WorkflowCustomStage
+export type WorkflowConfig = {
+  features?: Partial<Record<WorkflowFeatureId, WorkflowPolicy>>
+  stages?: WorkflowStage[]
+}
+export type WorkflowDraft = {
+  features: Record<WorkflowFeatureId, WorkflowPolicy>
+  stages: WorkflowStage[]
+}
 type Model = string | (string | { id: string; variant?: string })[]
 type Override = { model?: Model; variant?: string; prompt?: string; orchestratorPrompt?: string }
 type Agents = Record<string, Override>
-type Config = { agents?: Agents; preset?: string; presets?: Record<string, Agents>; disabled_agents?: string[] }
+type Config = { agents?: Agents; preset?: string; presets?: Record<string, Agents>; disabled_agents?: string[]; workflow?: WorkflowConfig }
 export type Files = Record<Scope, { path: string; text: string | null; config: Config }>
 export type Change = { agent: string; field: Field; value?: string }
 export type Edit = {
@@ -22,6 +50,97 @@ export type Edit = {
   removeAgents?: string[]
   active?: string | null // 未指定保持不变，null 删除本层选择
   changes: Change[]
+  workflow?: WorkflowConfig | null // undefined 不修改，null 删除本层 workflow
+}
+const builtinStageIds = new Set<string>(builtinWorkflowStages.map(stage => stage.id))
+const customStageIdPattern = /^[a-z][a-z0-9-]{0,31}$/
+const featureIds = new Set<string>(workflowFeatures.map(feature => feature.id))
+
+export function validateWorkflow(value: unknown): WorkflowConfig {
+  const fail = (): never => { throw Error('配置结构错误，请检查 workflow') }
+  if (!object(value)) return fail()
+  const raw = value as Record<string, unknown>
+  if (Object.keys(raw).some(key => key !== 'features' && key !== 'stages')) return fail()
+  if (raw.features !== undefined) {
+    if (!object(raw.features)) return fail()
+    for (const [key, policy] of Object.entries(raw.features as Record<string, unknown>)) {
+      if (!featureIds.has(key) || (policy !== 'ask' && policy !== 'on' && policy !== 'off')) return fail()
+    }
+  }
+  if (raw.stages !== undefined) {
+    if (!Array.isArray(raw.stages) || raw.stages.length === 0) return fail()
+    const seen = new Set<string>()
+    for (const stage of raw.stages) {
+      if (typeof stage === 'string') {
+        if (!builtinStageIds.has(stage) || seen.has(stage)) return fail()
+        seen.add(stage)
+        continue
+      }
+      if (!object(stage)) return fail()
+      const custom = stage as Record<string, unknown>
+      if (Object.keys(custom).some(key => !['id', 'name', 'description', 'instructions', 'output'].includes(key))) return fail()
+      if (typeof custom.id !== 'string' || !customStageIdPattern.test(custom.id) || builtinStageIds.has(custom.id) || seen.has(custom.id)) return fail()
+      if (typeof custom.name !== 'string' || !custom.name.trim() || custom.name.length > 64) return fail()
+      if (typeof custom.instructions !== 'string' || !custom.instructions.trim()) return fail()
+      if (custom.description !== undefined && (typeof custom.description !== 'string' || !custom.description.trim() || custom.description.length > 240)) return fail()
+      if (custom.output !== undefined && (typeof custom.output !== 'string' || !custom.output.trim() || custom.output.length > 64)) return fail()
+      seen.add(custom.id)
+    }
+  }
+  return value as WorkflowConfig
+}
+
+export function normalizeWorkflow(config?: WorkflowConfig): WorkflowDraft {
+  const features = Object.fromEntries(
+    workflowFeatures.map(feature => [feature.id, config?.features?.[feature.id] ?? 'ask'])
+  ) as Record<WorkflowFeatureId, WorkflowPolicy>
+  const stages = config?.stages !== undefined
+    ? config.stages.map(stage => typeof stage === 'string' ? stage : { ...stage })
+    : builtinWorkflowStages.map(stage => stage.id) as WorkflowStage[]
+  return { features, stages }
+}
+
+export function isDefaultWorkflowDraft(draft: WorkflowDraft) {
+  return workflowFeatures.every(feature => draft.features[feature.id] === 'ask') &&
+    draft.stages.length === builtinWorkflowStages.length &&
+    draft.stages.every((stage, index) => stage === builtinWorkflowStages[index].id)
+}
+
+export function toWorkflowConfig(draft: WorkflowDraft): WorkflowConfig | null {
+  if (isDefaultWorkflowDraft(draft)) return null
+  const defaults = new Set(builtinWorkflowStages.map(stage => stage.id as string))
+  const features: Partial<Record<WorkflowFeatureId, WorkflowPolicy>> = {}
+  for (const feature of workflowFeatures) {
+    if (draft.features[feature.id] !== 'ask') features[feature.id] = draft.features[feature.id]
+  }
+  const stagesDefault = draft.stages.length === defaults.size &&
+    draft.stages.every((stage, index) => stage === builtinWorkflowStages[index].id)
+  const config: WorkflowConfig = {}
+  if (Object.keys(features).length) config.features = features
+  if (!stagesDefault) {
+    config.stages = draft.stages.map(stage => typeof stage === 'string' ? stage : {
+      id: stage.id,
+      name: stage.name,
+      ...(stage.description ? { description: stage.description } : {}),
+      instructions: stage.instructions,
+      ...(stage.output ? { output: stage.output } : {}),
+    })
+  }
+  return config
+}
+
+export function sameWorkflowDraft(a: WorkflowDraft, b: WorkflowDraft) {
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+export function mergeWorkflowConfigs(user?: WorkflowConfig, project?: WorkflowConfig): WorkflowDraft {
+  if (!project) return normalizeWorkflow(user)
+  if (!user) return normalizeWorkflow(project)
+  const merged: WorkflowConfig = {
+    features: { ...(user.features ?? {}), ...(project.features ?? {}) },
+    stages: project.stages !== undefined ? project.stages : user.stages,
+  }
+  return normalizeWorkflow(merged)
 }
 
 function checkKeys(node: Node) {
@@ -58,6 +177,7 @@ export function decode(text: string): Config {
       (c.preset !== undefined && typeof c.preset !== 'string') ||
       (c.disabled_agents !== undefined && (!Array.isArray(c.disabled_agents) || !c.disabled_agents.every(x => typeof x === 'string'))))
     throw Error('配置结构错误，请检查 agents、presets、preset 和 disabled_agents')
+  if (c.workflow !== undefined) validateWorkflow(c.workflow)
   return c
 }
 
@@ -138,8 +258,18 @@ export function configuredPrompt(files: Files, agent: string, field: 'prompt' | 
 }
 
 export function applyEdit(files: Files, edit: Edit) {
-  const { scope, target, create, remove, removeAgents, active, changes } = edit
+  const { scope, target, create, remove, removeAgents, active, changes, workflow } = edit
   const file = files[scope]
+  if (workflow !== undefined) {
+    if (target || create || remove || removeAgents?.length || active !== undefined || changes.length)
+      throw Error('工作流配置只能单独保存')
+    if (workflow !== null) validateWorkflow(workflow)
+    let text = file.text ?? '{}\n'
+    const indent = text.match(/\n([ \t]+)"/)?.[1] ?? '  '
+    const formattingOptions = { insertSpaces: !indent.includes('\t'), tabSize: indent.length, eol: text.includes('\r\n') ? '\r\n' : '\n' }
+    text = applyEdits(text, modify(text, ['workflow'], workflow ?? undefined, { formattingOptions }))
+    return { ...file, text, config: decode(text) }
+  }
   const names = presetNames(files, scope)
   if (removeAgents?.length) {
     if (target || create || remove) throw Error('只能删除独立 Agent 覆盖')

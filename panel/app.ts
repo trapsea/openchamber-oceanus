@@ -1,5 +1,10 @@
 import type { connectHost } from '@openchamber/sdk'
-import { applyEdit, assertFresh, configuredPrompt, load, localAgent, presetNames, resolve, roles, selected, type Edit, type Files, type Scope } from './config'
+import {
+  applyEdit, assertFresh, builtinWorkflowStages, configuredPrompt, load, localAgent,
+  mergeWorkflowConfigs, normalizeWorkflow, presetNames, resolve, roles, sameWorkflowDraft,
+  selected, toWorkflowConfig, workflowFeatures, type Edit, type Files, type Scope,
+  type WorkflowConfig, type WorkflowDraft, type WorkflowPolicy, type WorkflowStage,
+} from './config'
 
 type Host = Pick<ReturnType<typeof connectHost>, 'readFile' | 'writeFile' | 'pickModel' | 'serviceRequest'> & {
   writeClipboard?: (text: string) => Promise<void>
@@ -18,19 +23,43 @@ function errorMessage(error: unknown) {
   return String(error)
 }
 
-type ViewMode = 'presets' | 'overrides'
-type Draft = Edit & { files: Files; view: ViewMode }
+type ViewMode = 'presets' | 'overrides' | 'workflow'
+type Draft = Edit & { files: Files; view: ViewMode; workflowDraft?: WorkflowDraft }
 function start(files: Files, scope: Scope, view: ViewMode = 'presets'): Draft {
   const names = presetNames(files, scope)
   const active = selected(files, scope)
   const target = view === 'presets'
     ? (active && names.includes(active) ? active : names[0])
     : undefined
-  return { files, scope, view, changes: [], target }
+  return {
+    files, scope, view, changes: [], target,
+    ...(view === 'workflow' ? { workflowDraft: normalizeWorkflow(files[scope].config.workflow) } : {}),
+  }
+}
+function workflowPayload(files: Files, scope: Scope, draft: WorkflowDraft): WorkflowConfig | null | undefined {
+  const saved = normalizeWorkflow(files[scope].config.workflow)
+  if (sameWorkflowDraft(saved, draft)) return undefined
+  return toWorkflowConfig(draft)
+}
+function workflowDirty(draft: Draft) {
+  if (draft.view !== 'workflow' || !draft.workflowDraft) return false
+  return workflowPayload(draft.files, draft.scope, draft.workflowDraft) !== undefined
 }
 function count(draft: Draft) {
   return draft.changes.length + Number(!!draft.create) + Number(!!draft.remove) +
-    Number(draft.active !== undefined) + (draft.removeAgents?.length ?? 0)
+    Number(draft.active !== undefined) + (draft.removeAgents?.length ?? 0) + Number(workflowDirty(draft))
+}
+const policyLabels: Record<WorkflowPolicy, string> = { ask: '每次询问', on: '强制开启', off: '关闭' }
+function stageName(stage: WorkflowStage) {
+  if (typeof stage === 'string') return builtinWorkflowStages.find(item => item.id === stage)?.name ?? stage
+  return stage.name
+}
+function stageSummary(stage: WorkflowStage) {
+  if (typeof stage === 'string') {
+    const info = builtinWorkflowStages.find(item => item.id === stage)
+    return info ? `${info.name}（${info.id}）· ${info.description}` : stage
+  }
+  return `${stage.name}（${stage.id}）· 自定义阶段${stage.description ? ` · ${stage.description}` : ''}`
 }
 function itemModel(raw: unknown): string {
   const first = Array.isArray(raw) ? raw[0] : raw
@@ -48,7 +77,7 @@ export function mount(host: Host) {
   let promptsToken = 0
   const promptListeners = new Set<() => void>()
   const pendingOverrideAgents = new Set<string>()
-  const agents = byId('agents'), preview = byId('preview')
+  const agents = byId('agents'), preview = byId('preview'), workflowEditor = byId('workflow-editor')
   const selector = byId('target') as HTMLSelectElement
   const overrideSelector = byId('override-target') as HTMLSelectElement
   const form = byId('new-preset')
@@ -104,12 +133,17 @@ export function mount(host: Host) {
     button('project').disabled = !directory || !state || !!n || busy
     button('view-presets').disabled = !state || busy
     button('view-overrides').disabled = !state || busy
-    agents.inert = busy || !!state?.remove
+    button('view-workflow').disabled = !state || busy
     const view = state?.view
-    byId('view-presets').setAttribute('aria-pressed', String(view !== 'overrides'))
+    agents.inert = busy || !!state?.remove || view === 'workflow'
+    workflowEditor.inert = busy
+    byId('view-presets').setAttribute('aria-pressed', String(view === 'presets'))
     byId('view-overrides').setAttribute('aria-pressed', String(view === 'overrides'))
+    byId('view-workflow').setAttribute('aria-pressed', String(view === 'workflow'))
     byId('presets').hidden = !state || view !== 'presets'
     byId('override-toolbar').hidden = !state || view !== 'overrides'
+    workflowEditor.hidden = !state || view !== 'workflow'
+    agents.hidden = view === 'workflow'
     byId('effective').hidden = !state
     byId('presets').inert = busy
     byId('override-toolbar').inert = busy
@@ -179,10 +213,247 @@ export function mount(host: Host) {
       row.append(identity, values, text('div', promptLine, 'effective-prompt'))
       body.append(row)
     }
+    const effectiveWorkflow = mergeWorkflowConfigs(files.user.config.workflow, files.project.config.workflow)
+    const workflowRow = document.createElement('div')
+    workflowRow.className = 'effective-row'
+    const workflowIdentity = document.createElement('div')
+    workflowIdentity.className = 'effective-agent'
+    workflowIdentity.append(text('strong', 'Sisyphus 工作流'), text('small', '用户 / 项目 workflow 合并'))
+    const workflowValues = document.createElement('div')
+    workflowValues.className = 'effective-values'
+    const reviewStageActive = effectiveWorkflow.stages.includes('review')
+    for (const feature of workflowFeatures) {
+      const policy = feature.id === 'review_loop' && !reviewStageActive ? 'off' : effectiveWorkflow.features[feature.id]
+      workflowValues.append(text('span', `${feature.label}：${policyLabels[policy]}${feature.id === 'review_loop' && !reviewStageActive ? '（无 Review 阶段）' : ''}`, 'badge'))
+    }
+    const stageLine = effectiveWorkflow.stages.map((stage, index) => `${index + 1}. ${stageName(stage)}`).join(' → ')
+    workflowRow.append(workflowIdentity, workflowValues, text('div', `阶段顺序：${stageLine || '未配置'}`, 'effective-prompt'))
+    body.append(workflowRow)
   }
   function target() {
     const { scope, files } = state!
     return (scope === 'project' ? `${directory}/` : '') + files[scope].path
+  }
+
+  function updateWorkflowDraft(next: WorkflowDraft, rerender = false, notice = '') {
+    if (!state || state.view !== 'workflow') return
+    state.workflowDraft = next
+    preview.hidden = true
+    message(notice)
+    controls()
+    if (rerender) render()
+  }
+
+  function renderWorkflowEditor() {
+    const draftState = state
+    if (!draftState || draftState.view !== 'workflow') return
+    const { files, scope } = draftState
+    if (!draftState.workflowDraft) draftState.workflowDraft = normalizeWorkflow(files[scope].config.workflow)
+    const wf = draftState.workflowDraft
+    const scopeLabel = scope === 'user' ? '用户默认' : '当前项目'
+    workflowEditor.replaceChildren()
+
+    const head = document.createElement('div')
+    head.className = 'section-head'
+    head.append(text('span', 'Sisyphus 工作流', 'section-title'))
+    head.append(text('span', files[scope].config.workflow ? '本层已配置' : '默认（未配置）', 'pill'))
+    workflowEditor.append(head)
+    workflowEditor.append(text('p', `当前编辑${scopeLabel}作用域的顶层 workflow 配置；特性开关为 ask 时保留逐任务询问，on/off 时固定且不再询问。`, 'hint'))
+
+    const featureSection = document.createElement('div')
+    featureSection.className = 'wf-section'
+    featureSection.append(text('div', '特性开关', 'wf-title'))
+    for (const feature of workflowFeatures) {
+      const row = document.createElement('div')
+      row.className = 'wf-feature'
+      const main = document.createElement('div')
+      main.className = 'wf-feature-main'
+      main.append(text('strong', feature.label), text('small', feature.description))
+      const select = document.createElement('select')
+      select.className = 'control wf-policy'
+      select.dataset.feature = feature.id
+      select.setAttribute('aria-label', feature.label)
+      for (const policy of ['ask', 'on', 'off'] as const) select.add(new Option(policyLabels[policy], policy))
+      select.value = wf.features[feature.id]
+      select.onchange = () => {
+        const next: WorkflowDraft = {
+          ...draftState.workflowDraft!,
+          features: { ...draftState.workflowDraft!.features, [feature.id]: select.value as WorkflowPolicy },
+        }
+        updateWorkflowDraft(next, true)
+      }
+      row.append(main, select)
+      featureSection.append(row)
+    }
+    if (!wf.stages.includes('review')) {
+      featureSection.append(text('p', '当前阶段列表未包含 Review；review_loop 规则不会生效。', 'hint warn'))
+    }
+    workflowEditor.append(featureSection)
+
+    const stageSection = document.createElement('div')
+    stageSection.className = 'wf-section'
+    stageSection.append(text('div', '阶段顺序', 'wf-title'))
+    const stageList = document.createElement('div')
+    stageList.className = 'wf-stages'
+
+    const moveStage = (index: number, delta: -1 | 1) => {
+      const targetIndex = index + delta
+      if (targetIndex < 0 || targetIndex >= wf.stages.length) return
+      const stages = [...wf.stages]
+      const [item] = stages.splice(index, 1)
+      stages.splice(targetIndex, 0, item)
+      updateWorkflowDraft({ ...draftState.workflowDraft!, stages }, true)
+    }
+    const removeStage = (index: number) => {
+      if (wf.stages.length <= 1) {
+        message('工作流至少保留一个阶段。', 'warn')
+        return
+      }
+      const removed = wf.stages[index]
+      const stages = wf.stages.filter((_, i) => i !== index)
+      updateWorkflowDraft({ ...draftState.workflowDraft!, stages }, true, `已移除阶段：${stageName(removed)}`)
+    }
+
+    wf.stages.forEach((stage, index) => {
+      const row = document.createElement('div')
+      row.className = 'wf-stage'
+      row.dataset.stage = typeof stage === 'string' ? stage : stage.id
+      const head = document.createElement('div')
+      head.className = 'wf-stage-head'
+      head.append(text('span', String(index + 1), 'wf-order'))
+      const main = document.createElement('div')
+      main.className = 'wf-stage-main'
+      const title = text('strong', typeof stage === 'string' ? stageName(stage) : stage.name)
+      const sub = text('small', typeof stage === 'string'
+        ? (() => { const info = builtinWorkflowStages.find(item => item.id === stage); return `${info?.description ?? ''} · ${stage}` })()
+        : `自定义阶段 · ${stage.id}${stage.description ? ` · ${stage.description}` : ''}`)
+      main.append(title, sub)
+      const actions = document.createElement('div')
+      actions.className = 'wf-stage-actions'
+      const up = text('button', '↑', 'btn ghost small') as HTMLButtonElement
+      up.type = 'button'; up.title = '上移'; up.setAttribute('aria-label', `上移 ${stageName(stage)}`); up.disabled = index === 0
+      up.onclick = () => moveStage(index, -1)
+      const down = text('button', '↓', 'btn ghost small') as HTMLButtonElement
+      down.type = 'button'; down.title = '下移'; down.setAttribute('aria-label', `下移 ${stageName(stage)}`); down.disabled = index === wf.stages.length - 1
+      down.onclick = () => moveStage(index, 1)
+      const remove = text('button', '移除', 'btn danger small') as HTMLButtonElement
+      remove.type = 'button'; remove.setAttribute('aria-label', `移除 ${stageName(stage)}`)
+      remove.onclick = () => removeStage(index)
+      actions.append(up, down, remove)
+      head.append(main, actions)
+      row.append(head)
+
+      if (typeof stage !== 'string') {
+        const fields = document.createElement('div')
+        fields.className = 'wf-custom-fields'
+        const updateCustom = (patch: Partial<typeof stage>) => {
+          const current = draftState.workflowDraft!
+          const stages = current.stages.map((item, i) => i === index && typeof item !== 'string' ? { ...item, ...patch } : item)
+          updateWorkflowDraft({ ...current, stages }, false)
+        }
+        const nameInput = document.createElement('input')
+        nameInput.className = 'control wf-custom-name'
+        nameInput.placeholder = '阶段名称'
+        nameInput.ariaLabel = '自定义阶段名称'
+        nameInput.value = stage.name
+        nameInput.oninput = () => { updateCustom({ name: nameInput.value }); title.textContent = nameInput.value.trim() || '未命名阶段' }
+        const descInput = document.createElement('input')
+        descInput.className = 'control wf-custom-description'
+        descInput.placeholder = '阶段说明（可选）'
+        descInput.ariaLabel = '自定义阶段说明'
+        descInput.value = stage.description ?? ''
+        descInput.oninput = () => updateCustom({ description: descInput.value })
+        const instructionsInput = document.createElement('textarea')
+        instructionsInput.className = 'wf-custom-instructions'
+        instructionsInput.placeholder = 'Sisyphus 在此阶段执行的具体指令（必填）'
+        instructionsInput.ariaLabel = '自定义阶段指令'
+        instructionsInput.value = stage.instructions
+        instructionsInput.oninput = () => updateCustom({ instructions: instructionsInput.value })
+        const outputInput = document.createElement('input')
+        outputInput.className = 'control wf-custom-output'
+        outputInput.placeholder = '产出名（可选，默认 <id>_report）'
+        outputInput.ariaLabel = '自定义阶段产出名'
+        outputInput.value = stage.output ?? ''
+        outputInput.oninput = () => updateCustom({ output: outputInput.value })
+        fields.append(nameInput, descInput, instructionsInput, outputInput)
+        row.append(fields)
+      }
+      stageList.append(row)
+    })
+    stageSection.append(stageList)
+
+    const addWrap = document.createElement('div')
+    addWrap.className = 'wf-add'
+    const existingIds = new Set(wf.stages.map(stage => typeof stage === 'string' ? stage : stage.id))
+    const availableBuiltins = builtinWorkflowStages.filter(stage => !existingIds.has(stage.id))
+    const builtinRow = document.createElement('div')
+    builtinRow.className = 'wf-add-row'
+    const builtinSelect = document.createElement('select')
+    builtinSelect.className = 'control wf-add-builtin-select'
+    builtinSelect.setAttribute('aria-label', '选择要添加的内置阶段')
+    if (availableBuiltins.length === 0) {
+      const option = new Option('全部内置阶段均已添加', '')
+      option.disabled = true
+      builtinSelect.add(option)
+    } else {
+      for (const info of availableBuiltins) builtinSelect.add(new Option(`${info.name} · ${info.description}`, info.id))
+    }
+    const addBuiltinBtn = text('button', '添加内置阶段', 'btn small') as HTMLButtonElement
+    addBuiltinBtn.type = 'button'; addBuiltinBtn.className = 'btn small wf-add-builtin'
+    addBuiltinBtn.disabled = availableBuiltins.length === 0
+    addBuiltinBtn.onclick = () => {
+      const id = builtinSelect.value as WorkflowStage
+      if (!id) return
+      const stages: WorkflowStage[] = [...draftState.workflowDraft!.stages, id]
+      updateWorkflowDraft({ ...draftState.workflowDraft!, stages }, true, `已添加内置阶段：${stageName(id)}`)
+    }
+    builtinRow.append(builtinSelect, addBuiltinBtn)
+    addWrap.append(builtinRow)
+
+    const customGrid = document.createElement('div')
+    customGrid.className = 'wf-add-grid'
+    const idInput = document.createElement('input')
+    idInput.className = 'control wf-new-id'; idInput.placeholder = '自定义阶段 id（如 security-review）'; idInput.ariaLabel = '新自定义阶段 id'
+    const nameInput = document.createElement('input')
+    nameInput.className = 'control wf-new-name'; nameInput.placeholder = '阶段名称'; nameInput.ariaLabel = '新自定义阶段名称'
+    customGrid.append(idInput, nameInput)
+    const descInput = document.createElement('input')
+    descInput.className = 'control wf-new-description'; descInput.placeholder = '阶段说明（可选）'; descInput.ariaLabel = '新自定义阶段说明'
+    const outputInput = document.createElement('input')
+    outputInput.className = 'control wf-new-output'; outputInput.placeholder = '产出名（可选）'; outputInput.ariaLabel = '新自定义阶段产出名'
+    const outputGrid = document.createElement('div')
+    outputGrid.className = 'wf-add-grid'
+    outputGrid.append(descInput, outputInput)
+    const instructionsInput = document.createElement('textarea')
+    instructionsInput.className = 'control wf-new-instructions'
+    instructionsInput.placeholder = '阶段执行指令（必填）'
+    instructionsInput.ariaLabel = '新自定义阶段指令'
+    const addCustomBtn = text('button', '添加自定义阶段', 'btn small wf-add-custom') as HTMLButtonElement
+    addCustomBtn.type = 'button'
+    addCustomBtn.onclick = () => {
+      const id = idInput.value.trim()
+      const stageNameValue = nameInput.value.trim()
+      const instructions = instructionsInput.value.trim()
+      const description = descInput.value.trim()
+      const output = outputInput.value.trim()
+      if (!/^[a-z][a-z0-9-]{0,31}$/.test(id)) { message('自定义阶段 id 需以字母开头，仅包含小写字母、数字和连字符（最多 32 字符）。', 'error'); idInput.focus(); return }
+      if (builtinWorkflowStages.some(stage => stage.id === id)) { message('自定义阶段 id 不能与内置阶段重名。', 'error'); idInput.focus(); return }
+      if (existingIds.has(id)) { message('阶段 id 已存在，请更换。', 'error'); idInput.focus(); return }
+      if (!stageNameValue) { message('请填写自定义阶段名称。', 'error'); nameInput.focus(); return }
+      if (!instructions) { message('请填写自定义阶段指令。', 'error'); instructionsInput.focus(); return }
+      const custom: WorkflowStage = {
+        id, name: stageNameValue,
+        ...(description ? { description } : {}),
+        instructions,
+        ...(output ? { output } : {}),
+      }
+      const stages = [...draftState.workflowDraft!.stages, custom]
+      updateWorkflowDraft({ ...draftState.workflowDraft!, stages }, true, `已添加自定义阶段：${stageNameValue}`)
+    }
+    addWrap.append(customGrid, outputGrid, instructionsInput, addCustomBtn)
+    stageSection.append(addWrap)
+    workflowEditor.append(stageSection)
+    workflowEditor.append(text('p', '允许任意裁剪、重排内置阶段并插入自定义阶段；自定义阶段第一版由 Sisyphus 主 Agent 执行。也可使用上方“添加内置阶段”恢复已移除阶段。', 'hint'))
   }
 
   function render() {
@@ -223,13 +494,24 @@ export function mount(host: Host) {
         + (scope === 'user' && files.project.config.preset !== undefined ? ` 当前项目已固定预设：${files.project.config.preset}。` : '')
         + (files.project.text === null && files.user.text === null ? ' 尚未找到配置文件，请确认已安装 Oceanus。' : '')
         + (preset && !names.includes(preset) ? ' 当前预设不存在。' : '')
-    } else {
+    } else if (view === 'overrides') {
       byId('preset').textContent = ''
       selector.replaceChildren()
       selector.value = ''
       name.value = ''
       byId('note').textContent = `独立覆盖优先于所有预设；当前为${scope === 'user' ? '用户默认' : '当前项目'}作用域。按 Agent 单独新增、编辑或删除，最终结果见上方“最终生效配置”。`
         + (files.project.text === null && files.user.text === null ? ' 尚未找到配置文件，请确认已安装 Oceanus。' : '')
+    } else {
+      byId('preset').textContent = ''
+      selector.replaceChildren()
+      selector.value = ''
+      name.value = ''
+      byId('note').textContent = `工作流为顶层配置（${scope === 'user' ? '用户默认' : '当前项目'}作用域），独立于 preset；保存后由 Oceanus 读取 workflow.features 与 workflow.stages。`
+        + (files.project.text === null && files.user.text === null ? ' 尚未找到配置文件，请确认已安装 Oceanus。' : '')
+    }
+    if (view === 'workflow') {
+      renderWorkflowEditor()
+      return
     }
 
     const savedOverrides = new Set(Object.keys(files[scope].config.agents ?? {}))
@@ -736,6 +1018,7 @@ export function mount(host: Host) {
   }
   button('view-presets').onclick = () => switchView('presets')
   button('view-overrides').onclick = () => switchView('overrides')
+  button('view-workflow').onclick = () => switchView('workflow')
   button('override-add').onclick = () => {
     if (!state || state.view !== 'overrides' || busy) return
     const agent = overrideSelector.value
@@ -769,6 +1052,70 @@ export function mount(host: Host) {
     const draft = state!
     const { files, scope, changes, active, target: editing, removeAgents } = draft
     try {
+      if (draft.view === 'workflow') {
+        const beforeDraft = normalizeWorkflow(files[scope].config.workflow)
+        const afterDraft = draft.workflowDraft ?? beforeDraft
+        const payload = workflowPayload(files, scope, afterDraft)
+        draft.workflow = payload
+        const updated = applyEdit(files, draft)
+        const next = { ...files, [scope]: updated }
+        message()
+        preview.replaceChildren(text('strong', `保存到 ${target()}`))
+        preview.append(text('p', `${scope === 'user' ? '用户默认' : '当前项目'}工作流配置${payload === null ? '将恢复为默认（移除本层 workflow 配置）' : '将写入顶层 workflow 字段'}；保存前请核对以下差异。`))
+        for (const feature of workflowFeatures) {
+          const before = beforeDraft.features[feature.id]
+          const after = afterDraft.features[feature.id]
+          if (before !== after) preview.append(text('p', `${feature.label}：${policyLabels[before]} → ${policyLabels[after]}`))
+        }
+        const beforeIds = beforeDraft.stages.map(stage => typeof stage === 'string' ? stage : stage.id)
+        const afterIds = afterDraft.stages.map(stage => typeof stage === 'string' ? stage : stage.id)
+        if (JSON.stringify(beforeDraft.stages) !== JSON.stringify(afterDraft.stages)) {
+          preview.append(text('p', `阶段顺序：之前 ${beforeDraft.stages.map(stageName).join(' → ') || '空'}；之后 ${afterDraft.stages.map(stageName).join(' → ') || '空'}`, 'warn'))
+          const addedCustom = afterDraft.stages.filter(stage => typeof stage !== 'string' && !beforeIds.includes(stage.id))
+          for (const stage of addedCustom) {
+            if (typeof stage === 'string') continue
+            preview.append(text('p', `新增自定义阶段 ${stage.name}（${stage.id}，由 Sisyphus 执行）：${stage.instructions.slice(0, 120)}${stage.instructions.length > 120 ? '…' : ''}`))
+          }
+          const removedNames = beforeDraft.stages.filter(stage => !afterIds.includes(typeof stage === 'string' ? stage : stage.id)).map(stageName)
+          if (removedNames.length) preview.append(text('p', `移除阶段：${removedNames.join('、')}（对应阶段 Skill 不再注册）`, 'warn'))
+          if (beforeIds.includes('review') && !afterIds.includes('review'))
+            preview.append(text('p', '已移除 Review 阶段：保存后不再注册 oceanus-review Skill，Finish 与总契约会适配为直接接收上一阶段交接与验证证据。', 'warn'))
+        }
+        if (payload === null)
+          preview.append(text('p', '本层 workflow 将与默认值一致：保存时移除 workflow 字段，恢复六阶段与全部“每次询问”。', 'hint'))
+        preview.append(text('p', '保存后需重新加载 OpenCode 或等待 Oceanus 热重载；已有会话的旧提示词建议在新会话中完全刷新。', 'hint'))
+        const save = document.createElement('button')
+        save.textContent = '确认保存'
+        save.className = 'btn primary'
+        save.onclick = async () => {
+          const current = version, key = directory, path = target()
+          busy = save.disabled = true
+          controls()
+          try {
+            const latest = await load(host.readFile, key)
+            if (version !== current) return
+            assertFresh(files, latest)
+            await host.writeFile(updated.path, updated.text)
+            drafts.delete(key)
+            if (version !== current) return
+            state = start(next, scope, draft.view)
+            render()
+            message(`已保存：${path}。请重新加载 Oceanus / OpenCode 或等待插件热重载使工作流生效。`, 'ok')
+            byId('status').scrollIntoView({ block: 'nearest' })
+          } catch (error) {
+            if (current === version) {
+              preview.append(text('p', String(error), 'error'))
+              save.disabled = false
+            }
+          } finally {
+            if (current === version) { busy = false; controls() }
+          }
+        }
+        preview.append(save)
+        preview.hidden = false
+        preview.scrollIntoView({ block: 'start' })
+        return
+      }
       const updated = applyEdit(files, draft)
       const next = { ...files, [scope]: updated }
       message()

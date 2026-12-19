@@ -4,7 +4,7 @@
 
 ## 从 GitHub 安装
 
-需要 **OpenChamber 2.10.0 或更高版本**。请先在 OpenCode 中安装 [opencode-oceanus](https://github.com/trapsea/opencode-oceanus)。本扩展是配置面板，不会代为安装或启动 Oceanus。
+需要 **OpenChamber 2.10.0 或更高版本**。请先在 OpenCode 中安装 [opencode-oceanus](https://github.com/trapsea/opencode-oceanus)（**工作流** 配置页需要 `opencode-oceanus` **1.3.0 或更高版本**）。本扩展是配置面板，不会代为安装或启动 Oceanus。
 
 1. 打开 OpenChamber 的 **设置 → 扩展（Settings → Extensions）**。
 2. 粘贴以下仓库地址，点击 **添加（Add）**：
@@ -24,10 +24,14 @@
 
 ## 配置入口与最终生效概览
 
-页面分为 **预设配置** 和 **独立覆盖** 两个配置页，顶部另有可展开的 **最终生效配置** 卡片。**最终生效配置** 按已保存的项目配置和用户配置合并，列出 9 个 Agent 的最终模型、思考级别、提示词来源和禁用状态，不包含未保存草稿；每次保存后会更新，预览区也会显示受影响 Agent 的预计结果。
+页面分为 **预设配置**、**独立覆盖** 和 **工作流** 三个配置页，顶部另有可展开的 **最终生效配置** 卡片。**最终生效配置** 按已保存的项目配置和用户配置合并，列出 9 个 Agent 的最终模型、思考级别、提示词来源和禁用状态，以及合并后的 Sisyphus 工作流特性与阶段顺序，不包含未保存草稿；每次保存后会更新，预览区也会显示受影响 Agent 的预计结果。
 
 - **预设配置**：管理命名的预设组（`presets.<名称>`），按所选预设编辑 9 个 Agent。
 - **独立覆盖**：单独管理当前作用域的 `agents.<agent>`，优先级高于所有预设；只列出已有的独立覆盖，并支持按 Agent 新增、编辑和整体删除。
+- **工作流**：编辑当前作用域顶层 `workflow` 配置：
+  - 特性开关 `sdd`、`tdd`、`review_loop`、`browser_verify` 支持 `每次询问`（缺省，保持原有 Intake 批问）、`强制开启`、`关闭`；关闭时插件从提示词中移除对应规则且不再询问。
+  - 阶段列表可任意移除、重排内置阶段 `intake`、`discuss`、`plan`、`execute`、`review`、`finish`，并可添加自定义阶段（id、名称、说明、指令、产出名），第一版由 Sisyphus 主 Agent 执行。
+  - 保存后插件重建 Agent 与阶段 Skills（支持热重载；未热重载时重新加载 Oceanus / OpenCode 生效）。
 
 默认作用域是 **用户默认**，可切换到 **当前项目**；未配置项目时入口显示 **添加当前项目配置**，首次保存时才创建项目文件。
 

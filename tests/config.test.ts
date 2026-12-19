@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test'
-import { load, resolve, applyEdit, assertFresh, decode, presetNames, selected, configuredPrompt, type Change, type Files } from '../panel/config'
+import { load, resolve, applyEdit, assertFresh, decode, presetNames, selected, configuredPrompt, normalizeWorkflow, toWorkflowConfig, mergeWorkflowConfigs, type Change, type Files, type WorkflowConfig } from '../panel/config'
 
 const missing = () => { throw { code: 'NOT_FOUND' } }
 const patch = (project: Files['project'], changes: Change[]) =>
@@ -132,4 +132,40 @@ test('独立 Agent 覆盖可整体删除，且不影响预设和模型字段', a
   files.project = applyEdit(files,{scope:'project',changes:[{agent:'fixer',field:'model',value:'x/y'}]})
   files.project = applyEdit(files,{scope:'project',changes:[{agent:'fixer',field:'model'}]})
   expect(files.project.config.agents).toBeUndefined()
+})
+
+test('workflow 顶层配置可校验、JSONC 局部保存与移除', async () => {
+  const files = await load(async path => path.startsWith('~') ? {content:
+    '{\n  // 保留注释\n  "preset": "A"\n}\n'} : missing(), '/repo')
+  const workflow: WorkflowConfig = {
+    features: { sdd: 'off', tdd: 'on', review_loop: 'ask', browser_verify: 'off' },
+    stages: ['intake', 'discuss', { id: 'security-review', name: '安全评审', instructions: '检查威胁模型并输出报告。' }, 'plan', 'execute', 'finish'],
+  }
+  files.user = applyEdit(files, { scope: 'user', changes: [], workflow })
+  expect(files.user.config.workflow).toEqual(workflow)
+  expect(files.user.text).toContain('// 保留注释')
+  expect(files.user.config.preset).toBe('A')
+  expect(() => applyEdit(files, { scope: 'user', changes: [], workflow: { stages: [] } })).toThrow()
+  expect(() => applyEdit(files, { scope: 'user', changes: [], workflow: { stages: ['plan', 'plan'] } })).toThrow()
+  expect(() => applyEdit(files, { scope: 'user', changes: [], workflow: { stages: ['Bad_Id'] } })).toThrow()
+  expect(() => applyEdit(files, { scope: 'user', changes: [{ agent: 'oracle', field: 'model', value: 'a/b' }], workflow })).toThrow()
+  files.user = applyEdit(files, { scope: 'user', changes: [], workflow: null })
+  expect(files.user.config.workflow).toBeUndefined()
+  expect(files.user.config.preset).toBe('A')
+  expect(files.user.text).toContain('// 保留注释')
+})
+
+test('workflow 规范化、默认裁剪与用户项目合并', () => {
+  const defaults = normalizeWorkflow(undefined)
+  expect(defaults.features).toEqual({ sdd: 'ask', tdd: 'ask', review_loop: 'ask', browser_verify: 'ask' })
+  expect(defaults.stages).toEqual(['intake', 'discuss', 'plan', 'execute', 'review', 'finish'])
+  expect(toWorkflowConfig(defaults)).toBeNull()
+  const draft = normalizeWorkflow({ features: { sdd: 'off' }, stages: ['intake', 'execute'] })
+  expect(toWorkflowConfig(draft)).toEqual({ features: { sdd: 'off' }, stages: ['intake', 'execute'] })
+  const merged = mergeWorkflowConfigs(
+    { features: { sdd: 'on', tdd: 'off' }, stages: ['intake', 'finish'] },
+    { features: { sdd: 'off' } },
+  )
+  expect(merged.features).toEqual({ sdd: 'off', tdd: 'off', review_loop: 'ask', browser_verify: 'ask' })
+  expect(merged.stages).toEqual(['intake', 'finish'])
 })

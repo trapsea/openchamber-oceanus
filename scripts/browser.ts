@@ -56,7 +56,7 @@ try {
   await page.click('#project')
   await page.waitForSelector('.empty-state')
   assert.equal(await page.locator('.agent-card').count(), 0)
-  assert.equal(await page.locator('.effective-row').count(), 9)
+  assert.equal(await page.locator('.effective-row').count(), 10)
 
   // 独立覆盖独立成页：新增、编辑、模型/思考级别、提示词和整体删除。
   await page.click('#view-overrides')
@@ -138,6 +138,53 @@ try {
   assert.deepEqual(await project(), {})
   assert.equal(await page.locator('.agent-card').count(), 0)
   assert.equal(await page.locator('#override-count').innerText(), '0 个已保存')
+
+  // 工作流配置页：三态特性开关、移除内置阶段、插入自定义阶段与预览保存。
+  await page.click('#user')
+  await page.click('#view-workflow')
+  await page.waitForSelector('#workflow-editor:not([hidden])')
+  assert.equal(await page.locator('.wf-stage').count(), 6)
+  for (const feature of ['sdd', 'tdd', 'review_loop', 'browser_verify']) {
+    await page.selectOption(`.wf-policy[data-feature="${feature}"]`, 'off')
+  }
+  assert.match(await page.locator('#count').innerText(), /1 项待保存/)
+  await page.locator('.wf-stage[data-stage="review"] button.danger').click()
+  assert.equal(await page.locator('.wf-stage').count(), 5)
+  await page.fill('.wf-new-id', 'security-review')
+  await page.fill('.wf-new-name', '安全评审')
+  await page.fill('.wf-new-description', '检查权限边界')
+  await page.fill('.wf-new-instructions', '输出威胁模型与缓解措施。')
+  await page.fill('.wf-new-output', 'security_review_report')
+  await page.click('.wf-add-custom')
+  assert.equal(await page.locator('.wf-stage').count(), 6)
+  for (let i = 0; i < 3; i++) {
+    await page.locator('.wf-stage[data-stage="security-review"] .wf-stage-actions button').first().click()
+  }
+  assert.deepEqual(
+    await page.locator('.wf-stage').evaluateAll(nodes => nodes.map(node => (node as HTMLElement).dataset.stage)),
+    ['intake', 'discuss', 'security-review', 'plan', 'execute', 'finish'],
+  )
+  await page.click('#review')
+  const workflowPreview = await page.innerText('#preview')
+  assert.match(workflowPreview, /阶段顺序：之前 Intake → Discuss → Plan → Execute → Review → Finish；之后 Intake → Discuss → 安全评审 → Plan → Execute → Finish/)
+  assert.match(workflowPreview, /移除阶段：Review/)
+  assert.match(workflowPreview, /已移除 Review 阶段/)
+  assert.match(workflowPreview, /新增自定义阶段 安全评审/)
+  await page.click('#preview button')
+  await page.waitForSelector('#status.ok')
+  assert.deepEqual(await page.evaluate(`JSON.parse(files['~/.config/opencode/opencode-oceanus.jsonc'])`), {
+    workflow: {
+      features: { sdd: 'off', tdd: 'off', review_loop: 'off', browser_verify: 'off' },
+      stages: [
+        'intake', 'discuss',
+        { id: 'security-review', name: '安全评审', description: '检查权限边界', instructions: '输出威胁模型与缓解措施。', output: 'security_review_report' },
+        'plan', 'execute', 'finish',
+      ],
+    },
+  })
+  assert.match(await page.locator('#effective-body').textContent() ?? '', /SDD：关闭/)
+  assert.match(await page.locator('#effective-body').textContent() ?? '', /安全评审/)
+  assert.match(await page.locator('#effective-body').textContent() ?? '', /Review 循环：关闭（无 Review 阶段）/)
 
   // 已有预设：切换、编辑、激活与继承。
   await page.evaluate(`files['~/.config/opencode/opencode-oceanus.jsonc'] = JSON.stringify({
