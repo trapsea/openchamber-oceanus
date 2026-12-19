@@ -19,6 +19,7 @@ export type Edit = {
   target?: string // 不指定预设时编辑独立的 agents 覆盖
   create?: boolean
   remove?: boolean
+  removeAgents?: string[]
   active?: string | null // 未指定保持不变，null 删除本层选择
   changes: Change[]
 }
@@ -137,9 +138,17 @@ export function configuredPrompt(files: Files, agent: string, field: 'prompt' | 
 }
 
 export function applyEdit(files: Files, edit: Edit) {
-  const { scope, target, create, remove, active, changes } = edit
+  const { scope, target, create, remove, removeAgents, active, changes } = edit
   const file = files[scope]
   const names = presetNames(files, scope)
+  if (removeAgents?.length) {
+    if (target || create || remove) throw Error('只能删除独立 Agent 覆盖')
+    for (const agent of removeAgents) {
+      if (!Object.hasOwn(roles, agent)) throw Error('未知配置项')
+    }
+    if (changes.some(change => removeAgents.includes(change.agent)))
+      throw Error('不能同时修改和删除同一 Agent 覆盖')
+  }
   if (remove && (!target || create || active !== undefined || changes.length ||
       !Object.hasOwn(file.config.presets ?? {}, target)))
     throw Error('只能删除当前作用域中已保存的预设，且不能与其他修改同时进行')
@@ -178,6 +187,22 @@ export function applyEdit(files: Files, edit: Edit) {
     if (value !== undefined && (field === 'prompt' || field === 'orchestratorPrompt') && !value.trim())
       throw Error(`${agent}：提示词不能为空`)
     write([...prefix, agent, field], value)
+  }
+  for (const agent of removeAgents ?? []) write(['agents', agent], undefined)
+  // 删除覆盖字段后若整个 agent 对象已为空，则一并移除该条目，避免残留空配置。
+  const touchedAgents = new Set(changes.map(change => change.agent))
+  let current = decode(text)
+  for (const agent of touchedAgents) {
+    if (removeAgents?.includes(agent)) continue
+    const container = target ? current.presets?.[target] : current.agents
+    const value = container?.[agent]
+    if (value !== undefined && Object.keys(value).length === 0) {
+      write([...prefix, agent], undefined)
+      current = decode(text)
+    }
+  }
+  if (!target && current.agents && Object.keys(current.agents).length === 0) {
+    write(['agents'], undefined)
   }
   if (active !== undefined) write(['preset'], active ?? undefined)
   return { ...file, text, config: decode(text) }

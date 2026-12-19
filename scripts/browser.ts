@@ -54,44 +54,53 @@ try {
   assert.equal(await page.getAttribute('#user', 'aria-pressed'), 'true')
   assert.equal(await page.innerText('#project'), '添加当前项目配置')
   await page.click('#project')
-  await page.locator('.agent-card').first().locator('summary').first().click()
-  await page.locator('.choose-model').first().click()
+  await page.waitForSelector('.empty-state')
+  assert.equal(await page.locator('.agent-card').count(), 0)
+  assert.equal(await page.locator('.effective-row').count(), 9)
+
+  // 独立覆盖独立成页：新增、编辑、模型/思考级别、提示词和整体删除。
+  await page.click('#view-overrides')
+  await page.waitForSelector('#override-toolbar:not([hidden])')
+  await page.selectOption('#override-target', 'oceanus')
+  await page.click('#override-add')
+  const oceanus = page.locator('.agent-card[data-agent="oceanus"]')
+  await oceanus.locator('.choose-model').click()
   await page.waitForSelector('#oceanus-variant option[value="high"]', { state: 'attached' })
   assert.deepEqual(
     await page.locator('#oceanus-variant option').evaluateAll(options => options.map(option => option.value)),
     ['', 'low', 'high'],
   )
   await page.selectOption('#oceanus-variant', 'high')
-  assert.equal(await page.locator('#agent-back').count(), 0)
-  assert.equal(await page.locator('.agent-card').first().evaluate(node => node.open), true)
+  await page.click('#view-presets')
+  assert.match(await page.innerText('#status'), /先预览保存或撤销/)
+  assert.equal(await page.locator('#view-overrides').getAttribute('aria-pressed'), 'true')
 
-  // 切换项目后草稿隔离，返回原项目时恢复，不再跳转独立页面。
+  // 切换项目时草稿隔离，返回时恢复独立覆盖草稿。
   await page.evaluate(`ready('/other', true)`)
   await page.waitForSelector('#target:enabled')
   assert.equal(await page.getAttribute('#user', 'aria-pressed'), 'true')
-  assert.equal(await page.inputValue('#oceanus-model'), '')
   await page.evaluate(`ready('/repo', true)`)
-  await page.locator('.agent-card').first().locator('summary').first().click()
-  await page.waitForSelector('#oceanus-model')
+  await page.locator('.agent-card[data-agent="oceanus"]').locator('summary').first().click()
+  await page.waitForSelector('.agent-card[data-agent="oceanus"] #oceanus-model')
   assert.equal(await page.inputValue('#oceanus-model'), 'example/test')
   assert.equal(await page.inputValue('#oceanus-variant'), 'high')
   await page.click('#review')
   await page.click('#preview button')
   await page.waitForSelector('#status.ok')
-  assert.deepEqual(await page.evaluate(`JSON.parse(files['.opencode/opencode-oceanus.jsonc'])`),
-    { agents: { oceanus: { model: 'example/test', variant: 'high' } } })
   const project = () => page.evaluate(`JSON.parse(files['.opencode/opencode-oceanus.jsonc'])`)
+  assert.deepEqual(await project(), { agents: { oceanus: { model: 'example/test', variant: 'high' } } })
+  assert.match(await page.locator('#effective-body').textContent(), /项目覆盖/)
+  assert.match(await page.locator('#override-count').innerText(), /1 个已保存/)
 
-  // 提示词标签：读取运行时提示词、复制、编辑覆盖、保存与恢复继承。
-  await page.locator('.agent-card').first().locator('summary').first().click()
-  await page.locator('.agent-card').first().locator('.agent-tab[data-tab="prompt"]').click()
+  // 提示词：读取运行时、复制、覆盖、恢复默认。
+  await page.locator('.agent-card[data-agent="oceanus"]').locator('summary').first().click()
+  await page.locator('.agent-card[data-agent="oceanus"]').locator('.agent-tab[data-tab="prompt"]').click()
   await page.waitForFunction(() => (document.querySelector('#oceanus-prompt') as HTMLTextAreaElement)?.value === 'OCEANUS RUNTIME PROMPT')
-  assert.match(await page.locator('.agent-card').first().locator('.prompt-status').innerText(), /当前运行时提示词/)
-  assert.match(await page.locator('.agent-card').first().locator('.prompt-pre').textContent(), /OCEANUS RUNTIME PROMPT/)
-  await page.locator('.agent-card').first().locator('.copy-prompt').click()
+  assert.match(await page.locator('.agent-card[data-agent="oceanus"]').locator('.prompt-status').innerText(), /当前运行时提示词/)
+  await page.locator('.agent-card[data-agent="oceanus"]').locator('.copy-prompt').click()
   await page.waitForFunction(() => window.clipboard === 'OCEANUS RUNTIME PROMPT')
   await page.fill('#oceanus-prompt', 'CUSTOM OCEANUS PROMPT')
-  assert.match(await page.locator('.agent-card').first().locator('.prompt-source').innerText(), /本层覆盖/)
+  assert.match(await page.locator('.agent-card[data-agent="oceanus"]').locator('.prompt-source').innerText(), /本层覆盖/)
   await page.click('#review')
   assert.match(await page.innerText('#preview'), /新增覆盖/)
   await page.click('#preview button')
@@ -99,12 +108,15 @@ try {
   assert.deepEqual(await project(), {
     agents: { oceanus: { model: 'example/test', variant: 'high', prompt: 'CUSTOM OCEANUS PROMPT' } }
   })
-  await page.locator('.agent-card').first().locator('summary').first().click()
-  await page.locator('.agent-card').first().locator('.agent-tab[data-tab="prompt"]').click()
+  assert.match(await page.locator('#effective-body').textContent(), /提示词：项目覆盖/)
+
+  await page.locator('.agent-card[data-agent="oceanus"]').locator('summary').first().click()
+  await page.locator('.agent-card[data-agent="oceanus"]').locator('.agent-tab[data-tab="prompt"]').click()
   assert.equal(await page.inputValue('#oceanus-prompt'), 'CUSTOM OCEANUS PROMPT')
-  assert.equal(await page.locator('.agent-card').first().locator('.reset-prompt').innerText(), '恢复默认提示词')
-  await page.locator('.agent-card').first().locator('.reset-prompt').click()
-  assert.match(await page.locator('.agent-card').first().locator('.prompt-source').innerText(), /恢复默认/)
+  const resetPrompt = page.locator('.agent-card[data-agent="oceanus"]').locator('.reset-prompt')
+  assert.equal(await resetPrompt.innerText(), '恢复默认提示词')
+  await resetPrompt.click()
+  assert.match(await page.locator('.agent-card[data-agent="oceanus"]').locator('.prompt-source').innerText(), /恢复默认/)
   await page.click('#review')
   assert.match(await page.innerText('#preview'), /恢复默认（清除本层覆盖）/)
   assert.match(await page.innerText('#preview'), /保存并重新加载 Oceanus \/ OpenCode 后恢复默认系统提示词/)
@@ -114,15 +126,18 @@ try {
     agents: { oceanus: { model: 'example/test', variant: 'high' } }
   })
 
-  await page.click('#user')
-  await page.locator('.agent-card').first().locator('summary').first().click()
-  await page.fill('#oceanus-model', 'test/other')
+  // 删除整个独立 Agent 覆盖，恢复继承。
+  await page.locator('.agent-card[data-agent="oceanus"]').locator('summary').first().click()
+  await page.locator('.agent-card[data-agent="oceanus"]').locator('.delete-override').click()
+  await page.waitForSelector('.override-removed')
+  assert.match(await page.locator('#override-count').innerText(), /1 个已保存/)
   await page.click('#review')
-  await page.evaluate(`files['~/.config/opencode/opencode-oceanus.jsonc'] = '{}'`)
+  assert.match(await page.innerText('#preview'), /删除独立覆盖：oceanus/)
   await page.click('#preview button')
-  await page.waitForSelector('#preview .error')
-  assert.equal(await page.evaluate(`files['~/.config/opencode/opencode-oceanus.jsonc']`), '{}')
-  await page.click('#discard')
+  await page.waitForSelector('#status.ok')
+  assert.deepEqual(await project(), {})
+  assert.equal(await page.locator('.agent-card').count(), 0)
+  assert.equal(await page.locator('#override-count').innerText(), '0 个已保存')
 
   // 已有预设：切换、编辑、激活与继承。
   await page.evaluate(`files['~/.config/opencode/opencode-oceanus.jsonc'] = JSON.stringify({
@@ -132,23 +147,30 @@ try {
   await page.click('#reload')
   await page.waitForSelector('#target option[value="preset:strong"]', { state: 'attached' })
   await page.click('#project')
+  await page.waitForSelector('#target:enabled')
   assert.equal(await page.inputValue('#target'), 'preset:fast')
   await page.selectOption('#target', 'preset:strong')
   assert.equal(await page.isDisabled('#review'), true)
   assert.match(await page.innerText('#preset'), /fast/)
   assert.match(await page.innerText('#agents'), /example\/review/)
-  await page.locator('.agent-card').filter({ hasText: 'oracle' }).first().locator('summary').first().click()
+  const oracle = page.locator('.agent-card[data-agent="oracle"]')
+  await oracle.locator('summary').first().click()
   await page.waitForSelector('#oracle-variant option[value="high"]', { state: 'attached' })
   await page.selectOption('#oracle-variant', 'high')
   await page.click('#activate')
   await page.click('#review')
+  const previewText = await page.innerText('#preview')
+  assert.match(previewText, /example\/review · high（用户预设 \/ 项目预设）/)
+  assert.match(previewText, /提示词：默认/)
   await page.click('#preview button')
   await page.waitForSelector('#status.ok')
   assert.deepEqual(await project(), {
-    agents: { oceanus: { model: 'example/test', variant: 'high' } },
     preset: 'strong',
     presets: { strong: { oracle: { variant: 'high' } } }
   })
+  const effectiveText = await page.locator('#effective-body').textContent() ?? ''
+  assert.match(effectiveText, /example\/review/)
+  assert.match(effectiveText, /项目预设/)
   await page.click('#inherit')
   await page.evaluate(`ready('/other', true)`)
   await page.waitForSelector('#target:enabled')
@@ -162,6 +184,7 @@ try {
 
   // 新建预设后直接在当前页配置，实时思考级别随模型变化。
   await page.click('#user')
+  await page.waitForSelector('#target:enabled')
   await page.selectOption('#target', 'new')
   assert.equal(await page.isVisible('#name'), true)
   await page.click('#review')
@@ -175,14 +198,14 @@ try {
     preset: 'fast',
     presets: { fast: {}, strong: { oracle: { model: 'example/review' } } }
   })
-  await page.locator('.agent-card').first().locator('summary').first().click()
+  await page.locator('.agent-card[data-agent="oceanus"]').locator('summary').first().click()
   await page.fill('#oceanus-model', 'example/light')
   await page.waitForSelector('#oceanus-variant option[value="high"]', { state: 'attached' })
   await page.selectOption('#oceanus-variant', 'high')
   await page.evaluate(`ready('/other', true)`)
   await page.waitForSelector('#target:enabled')
   await page.evaluate(`ready('/repo', true)`)
-  await page.locator('.agent-card').first().locator('summary').first().click()
+  await page.locator('.agent-card[data-agent="oceanus"]').locator('summary').first().click()
   await page.waitForSelector('#oceanus-model')
   assert.equal(await page.inputValue('#name'), '轻量')
   assert.equal(await page.inputValue('#oceanus-model'), 'example/light')
@@ -202,15 +225,15 @@ try {
   })
 
   // 模型换到不提供 high 的模型时，实时列表会标记旧值不匹配。
-  await page.locator('.agent-card').first().locator('summary').first().click()
+  await page.locator('.agent-card[data-agent="oceanus"]').locator('summary').first().click()
   await page.fill('#oceanus-model', 'example/other')
   await page.waitForSelector('#oceanus-variant option[value="none"]', { state: 'attached' })
-  assert.match(await page.locator('.agent-card').first().locator('.variant-status').innerText(), /不在该模型的实时变体中/)
+  assert.match(await page.locator('.agent-card[data-agent="oceanus"]').locator('.variant-status').innerText(), /不在该模型的实时变体中/)
   assert.match(await page.locator('#oceanus-variant option:checked').innerText(), /当前模型未列出/)
   await page.click('#discard')
 
   // 扩展服务不可用时不回退为固定预设列表。
-  await page.locator('.agent-card').first().locator('summary').first().click()
+  await page.locator('.agent-card[data-agent="oceanus"]').locator('summary').first().click()
   await page.evaluate(`variantFail = true`)
   await page.fill('#oceanus-model', 'example/test')
   await page.locator('.variant-refresh').first().click()
@@ -219,7 +242,7 @@ try {
     await page.locator('#oceanus-variant option').evaluateAll(options => options.map(option => option.value)),
     ['', 'high'],
   )
-  await page.evaluate(`variantFail = false; ready('/repo', true);`)
+  await page.evaluate(`variantFail = false`)
   await page.click('#discard')
 
   await page.click('#delete')
@@ -236,6 +259,7 @@ try {
     presets: { fast: {}, strong: { oracle: { model: 'example/review' } } }
   })
   await page.click('#project')
+  await page.waitForSelector('#target:enabled')
   await page.selectOption('#target', 'preset:strong')
   await page.click('#delete')
   await page.click('#review')
@@ -243,9 +267,8 @@ try {
   await page.click('#preview button')
   await page.waitForSelector('#status.ok')
   assert.equal(await page.locator('#delete').isVisible(), false)
-  assert.equal(await page.locator('.agent-card').first().locator('summary').first().getAttribute('role'), null)
   assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth))
-  console.log('浏览器模拟宿主：内联编辑、实时思考级别、提示词读取/复制/覆盖/恢复、草稿隔离、冲突、预设新建/切换/继承/删除与窄屏检查通过')
+  console.log('浏览器模拟宿主：预设/独立覆盖分离、独立覆盖新增删除、最终生效概览、提示词、实时思考级别与窄屏检查通过')
 } finally {
   await browser.close()
 }

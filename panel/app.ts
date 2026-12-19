@@ -18,14 +18,19 @@ function errorMessage(error: unknown) {
   return String(error)
 }
 
-type Draft = Edit & { files: Files }
-function start(files: Files, scope: Scope): Draft {
+type ViewMode = 'presets' | 'overrides'
+type Draft = Edit & { files: Files; view: ViewMode }
+function start(files: Files, scope: Scope, view: ViewMode = 'presets'): Draft {
+  const names = presetNames(files, scope)
   const active = selected(files, scope)
-  const target = active && presetNames(files, scope).includes(active) ? active : undefined
-  return { files, scope, changes: [], target }
+  const target = view === 'presets'
+    ? (active && names.includes(active) ? active : names[0])
+    : undefined
+  return { files, scope, view, changes: [], target }
 }
 function count(draft: Draft) {
-  return draft.changes.length + Number(!!draft.create) + Number(!!draft.remove) + Number(draft.active !== undefined)
+  return draft.changes.length + Number(!!draft.create) + Number(!!draft.remove) +
+    Number(draft.active !== undefined) + (draft.removeAgents?.length ?? 0)
 }
 function itemModel(raw: unknown): string {
   const first = Array.isArray(raw) ? raw[0] : raw
@@ -42,8 +47,10 @@ export function mount(host: Host) {
   let promptsError = ''
   let promptsToken = 0
   const promptListeners = new Set<() => void>()
+  const pendingOverrideAgents = new Set<string>()
   const agents = byId('agents'), preview = byId('preview')
   const selector = byId('target') as HTMLSelectElement
+  const overrideSelector = byId('override-target') as HTMLSelectElement
   const form = byId('new-preset')
   const name = byId('name') as HTMLInputElement
 
@@ -95,9 +102,17 @@ export function mount(host: Host) {
     button('reload').disabled = !!n || busy
     button('user').disabled = !state || !!n || busy
     button('project').disabled = !directory || !state || !!n || busy
+    button('view-presets').disabled = !state || busy
+    button('view-overrides').disabled = !state || busy
     agents.inert = busy || !!state?.remove
-    byId('presets').hidden = !state
+    const view = state?.view
+    byId('view-presets').setAttribute('aria-pressed', String(view !== 'overrides'))
+    byId('view-overrides').setAttribute('aria-pressed', String(view === 'overrides'))
+    byId('presets').hidden = !state || view !== 'presets'
+    byId('override-toolbar').hidden = !state || view !== 'overrides'
+    byId('effective').hidden = !state
     byId('presets').inert = busy
+    byId('override-toolbar').inert = busy
     selector.disabled = !!n || busy
     form.hidden = !state?.create
     if (!state) return
@@ -128,12 +143,41 @@ export function mount(host: Host) {
     try {
       const files = await load(host.readFile, directory)
       if (current !== version) return
+      pendingOverrideAgents.clear()
       state = start(files, 'user')
       message()
     } catch (error) {
       if (current === version) message(String(error), 'error')
     } finally {
       if (current === version) { busy = false; render() }
+    }
+  }
+  function paintEffective(files: Files) {
+    const body = byId('effective-body')
+    body.replaceChildren()
+    const activePreset = selected(files, 'project')
+    const projectOverrides = Object.keys(files.project.config.agents ?? {}).length
+    const userOverrides = Object.keys(files.user.config.agents ?? {}).length
+    byId('effective-title').textContent = directory ? '当前项目最终生效配置' : '当前生效配置'
+    byId('effective-badge').textContent = `预设：${activePreset || '未设置'}`
+    const note = text('p', `按已保存配置合并（项目独立覆盖 ${projectOverrides} 个 · 用户独立覆盖 ${userOverrides} 个）；不含未保存草稿。`, 'hint effective-note')
+    body.append(note)
+    const effectiveEdit: Edit = { scope: 'project', changes: [] }
+    for (const [agent, role] of Object.entries(roles)) {
+      const effective = resolve(files, agent)
+      const prompt = configuredPrompt(files, agent, 'prompt', effectiveEdit)
+      const orch = configuredPrompt(files, agent, 'orchestratorPrompt', effectiveEdit)
+      const row = document.createElement('div')
+      row.className = 'effective-row'
+      const identity = document.createElement('div')
+      identity.className = 'effective-agent'
+      identity.append(text('strong', agent + (effective.disabled ? ' · 已禁用' : '')), text('small', role))
+      const values = document.createElement('div')
+      values.className = 'effective-values'
+      values.append(text('code', effective.model || '跟随会话'), text('span', (effective.array ? '数组首项 · ' : '') + (effective.variant || '默认'), 'badge'))
+      const promptLine = `模型：${effective.modelSource} · 变体：${effective.variantSource} · 提示词：${prompt.value ? `${prompt.source}（${prompt.value.length} 字符）` : '默认'}${orch.value ? ` · 附加：${orch.source}` : ''}`
+      row.append(identity, values, text('div', promptLine, 'effective-prompt'))
+      body.append(row)
     }
   }
   function target() {
@@ -148,37 +192,113 @@ export function mount(host: Host) {
     byId('path').textContent = byId('preset').textContent = byId('note').textContent = ''
     controls()
     if (!state) return
-    const { files, scope, changes, target: editing } = state
+    const { files, scope, changes, target: editing, view } = state
+    paintEffective(files)
     button('project').textContent = files.project.text === null ? '添加当前项目配置' : '当前项目'
     for (const s of ['project', 'user']) button(s).setAttribute('aria-pressed', String(scope === s))
+    byId('path').textContent = `${files[scope].text === null ? '将新建' : '编辑'} ${target()}`
     const preset = selected(files, scope)
     const names = presetNames(files, scope)
     const inherited = scope === 'project' && files.project.config.preset === undefined && preset
-    byId('preset').textContent = `${scope === 'user' ? '用户默认预设' : '当前预设'}：${preset || '未设置'}${inherited ? ' · 继承' : ''}`
-    selector.replaceChildren(new Option('独立覆盖 · agents', ''))
-    for (const id of names) {
-      const user = !!files.user.config.presets?.[id]
-      const project = scope === 'project' && !!files.project.config.presets?.[id]
-      const source = project ? (user ? '项目 + 用户' : '项目') : '用户'
-      selector.add(new Option(`${id} · ${source}`, `preset:${id}`))
+    if (view === 'presets') {
+      byId('preset').textContent = `${scope === 'user' ? '用户默认预设' : '当前预设'}：${preset || '未设置'}${inherited ? ' · 继承' : ''}`
+      selector.replaceChildren()
+      if (!state.create && !editing) {
+        const placeholder = new Option('选择预设或新建…', '')
+        placeholder.disabled = true
+        selector.add(placeholder)
+      }
+      for (const id of names) {
+        const user = !!files.user.config.presets?.[id]
+        const project = scope === 'project' && !!files.project.config.presets?.[id]
+        const source = project ? (user ? '项目 + 用户' : '项目') : '用户'
+        selector.add(new Option(`${id} · ${source}`, `preset:${id}`))
+      }
+      selector.add(new Option('＋ 新建预设', 'new'))
+      selector.value = state.create ? 'new' : editing ? `preset:${editing}` : ''
+      name.value = state.create ? editing ?? '' : ''
+      byId('note').textContent = (editing || state.create
+        ? '预设摘要仅包含所选预设本身，不含独立覆盖；选择预设不会自动激活，按“设为当前预设”并保存后才切换。'
+        : '请选择或新建预设。最终合并结果见上方“最终生效配置”。')
+        + (scope === 'user' && files.project.config.preset !== undefined ? ` 当前项目已固定预设：${files.project.config.preset}。` : '')
+        + (files.project.text === null && files.user.text === null ? ' 尚未找到配置文件，请确认已安装 Oceanus。' : '')
+        + (preset && !names.includes(preset) ? ' 当前预设不存在。' : '')
+    } else {
+      byId('preset').textContent = ''
+      selector.replaceChildren()
+      selector.value = ''
+      name.value = ''
+      byId('note').textContent = `独立覆盖优先于所有预设；当前为${scope === 'user' ? '用户默认' : '当前项目'}作用域。按 Agent 单独新增、编辑或删除，最终结果见上方“最终生效配置”。`
+        + (files.project.text === null && files.user.text === null ? ' 尚未找到配置文件，请确认已安装 Oceanus。' : '')
     }
-    selector.add(new Option('＋ 新建预设', 'new'))
-    selector.value = state.create ? 'new' : editing ? `preset:${editing}` : ''
-    name.value = state.create ? editing ?? '' : ''
-    byId('path').textContent = `${files[scope].text === null ? '将新建' : '编辑'} ${target()}`
-    byId('note').textContent = (editing || state.create
-      ? '预设摘要仅包含所选预设本身，不含独立覆盖；选择不会自动激活。'
-      : '独立覆盖优先于预设，摘要显示当前项目的合并结果。')
-      + (!names.length && !state.create ? ' 暂无预设，可新建。' : '')
-      + (scope === 'user' && files.project.config.preset !== undefined ? ` 当前项目已固定预设：${files.project.config.preset}。` : '')
-      + (files.project.text === null && files.user.text === null ? ' 尚未找到配置文件，请确认已安装 Oceanus。' : '')
-      + (preset && !names.includes(preset) ? ' 当前预设不存在。' : '')
 
-    for (const [agent, role] of Object.entries(roles)) {
+    const savedOverrides = new Set(Object.keys(files[scope].config.agents ?? {}))
+    const pendingChangedAgents = new Set(changes.map(change => change.agent))
+    const overrideAgents = new Set<string>([...savedOverrides, ...pendingOverrideAgents, ...pendingChangedAgents])
+    const renderAgents: [string, string][] = view === 'presets'
+      ? (state.target || state.create ? Object.entries(roles) : [])
+      : Object.entries(roles).filter(([agent]) => overrideAgents.has(agent))
+
+    if (view === 'overrides') {
+      const available = Object.entries(roles).filter(([agent]) => !overrideAgents.has(agent))
+      overrideSelector.replaceChildren()
+      if (available.length === 0) {
+        const option = new Option('所有 Agent 均已配置独立覆盖', '')
+        option.disabled = true
+        overrideSelector.add(option)
+      } else {
+        for (const [agent, agentRole] of available) overrideSelector.add(new Option(`${agent} · ${agentRole}`, agent))
+      }
+      byId('override-count').textContent = `${savedOverrides.size} 个已保存`
+      button('override-add').disabled = busy || available.length === 0
+      overrideSelector.disabled = busy || available.length === 0
+      if (renderAgents.length === 0) {
+        const empty = document.createElement('section')
+        empty.className = 'card empty-state'
+        empty.append(text('p', '暂无独立 Agent 覆盖'), text('p', '在上方选择 Agent 并点击“添加独立覆盖”。'))
+        agents.append(empty)
+      }
+    } else if (renderAgents.length === 0) {
+      const empty = document.createElement('section')
+      empty.className = 'card empty-state'
+      empty.append(text('p', '当前作用域还没有可编辑的预设。'))
+      empty.append(text('p', '请在“编辑对象”选择“＋ 新建预设”，或切换到“独立覆盖”配置单个 Agent。'))
+      agents.append(empty)
+    }
+
+    for (const [agent, role] of renderAgents) {
+      if (view === 'overrides' && state.removeAgents?.includes(agent) && savedOverrides.has(agent)) {
+        const card = document.createElement('details')
+        card.className = 'agent-card override-removed'
+        card.dataset.agent = agent
+        card.open = true
+        card.innerHTML = `<summary>
+            <span class="agent-icon" aria-hidden="true"></span>
+            <span class="agent-main"><strong class="agent-name"></strong><small class="agent-role"></small></span>
+            <span class="agent-meta"><span class="badge">待删除</span></span>
+          </summary>
+          <div class="agent-body"><div class="override-remove">
+            <p class="warn">保存后将删除 ${agent} 的整个独立覆盖（模型、思考级别与提示词），恢复继承预设或默认值。</p>
+            <button type="button" class="btn small cancel-remove-override">取消删除</button>
+          </div></div>`
+        ;(card.querySelector('.agent-icon') as HTMLElement).textContent = agent.slice(0, 1).toUpperCase()
+        ;(card.querySelector('.agent-name') as HTMLElement).textContent = agent
+        ;(card.querySelector('.agent-role') as HTMLElement).textContent = role
+        ;(card.querySelector('.cancel-remove-override') as HTMLButtonElement).onclick = () => {
+          const rest = (state!.removeAgents ?? []).filter(item => item !== agent)
+          if (rest.length) state!.removeAgents = rest
+          else delete state!.removeAgents
+          message()
+          render()
+        }
+        agents.append(card)
+        continue
+      }
       const effective = resolve(files, agent, state)
       const local = localAgent(files, state, agent)
       const row = document.createElement('details')
       row.className = 'agent-card'
+      row.dataset.agent = agent
       row.innerHTML = `<summary>
           <span class="agent-icon" aria-hidden="true"></span>
           <span class="agent-main"><strong class="agent-name"></strong><small class="agent-role"></small></span>
@@ -231,8 +351,10 @@ export function mount(host: Host) {
             </details>
             <div class="panel-actions"><button type="button" class="btn ghost small reset-prompt" title="移除本层的 prompt 和 orchestratorPrompt 覆盖">恢复默认提示词</button></div>
           </div>
+          ${view === 'overrides' ? '<div class="override-footer"><button type="button" class="btn danger small delete-override">删除独立覆盖</button></div>' : ''}
         </div>`
       agents.append(row)
+      if (view === 'overrides' && pendingOverrideAgents.has(agent)) row.open = true
 
       const summary = row.querySelector('summary') as HTMLElement
       const agentName = row.querySelector('.agent-name') as HTMLElement
@@ -261,13 +383,42 @@ export function mount(host: Host) {
       const copyButton = row.querySelector('.copy-prompt') as HTMLButtonElement
       const refreshPrompts = row.querySelector('.prompt-refresh') as HTMLButtonElement
       const resetPrompt = row.querySelector('.reset-prompt') as HTMLButtonElement
+      const deleteOverride = row.querySelector('.delete-override') as HTMLButtonElement | null
 
       icon.textContent = agent.slice(0, 1).toUpperCase()
       agentRole.textContent = role + (effective.disabled ? ' · 已禁用' : '')
-      modelSummary.textContent = effective.model || '跟随会话'
-      variantSummary.textContent = (effective.array ? '数组首项 · ' : '') + (effective.variant || '默认')
-      fieldNote.textContent = `模型来源：${effective.modelSource} · 变体来源：${effective.variantSource}`
+      if (view === 'overrides') {
+        const localModelText = typeof local?.model === 'string' ? local.model : Array.isArray(local?.model) ? itemModel(local.model) : ''
+        const overriddenFields = [
+          local?.model !== undefined ? '模型' : '',
+          local?.variant !== undefined ? '思考级别' : '',
+          local?.prompt !== undefined || local?.orchestratorPrompt !== undefined ? '提示词' : '',
+        ].filter(Boolean)
+        modelSummary.textContent = localModelText || effective.model || '继承预设'
+        variantSummary.textContent = overriddenFields.length ? overriddenFields.join(' · ') : '待配置'
+      } else {
+        modelSummary.textContent = effective.model || '跟随会话'
+        variantSummary.textContent = (effective.array ? '数组首项 · ' : '') + (effective.variant || '默认')
+      }
+      fieldNote.textContent = `模型：${effective.modelSource} · 变体：${effective.variantSource}`
       if (effective.model) model.placeholder = `继承 · ${effective.model}`
+      if (deleteOverride) {
+        const savedOverride = savedOverrides.has(agent)
+        deleteOverride.textContent = savedOverride ? '删除独立覆盖' : '移除新增覆盖'
+        deleteOverride.onclick = () => {
+          for (let i = changes.length - 1; i >= 0; i--) {
+            if (changes[i].agent === agent) changes.splice(i, 1)
+          }
+          pendingOverrideAgents.delete(agent)
+          if (savedOverride) {
+            const current = state!.removeAgents ?? []
+            if (!current.includes(agent)) state!.removeAgents = [...current, agent]
+          }
+          preview.hidden = true
+          message(savedOverride ? `已标记删除 ${agent} 的独立覆盖，保存前可取消。` : `已移除 ${agent} 的新增草稿。`)
+          render()
+        }
+      }
 
       const mark = () => { agentName.textContent = agent + (changes.some(c => c.agent === agent) ? ' •' : '') }
       mark()
@@ -572,8 +723,33 @@ export function mount(host: Host) {
     message()
     controls()
   }
+  function switchView(next: ViewMode) {
+    if (!state || busy || state.view === next) return
+    if (count(state) > 0) {
+      message('请先预览保存或撤销当前修改，再切换配置类型。', 'warn')
+      return
+    }
+    pendingOverrideAgents.clear()
+    state = start(state.files, state.scope, next)
+    message()
+    render()
+  }
+  button('view-presets').onclick = () => switchView('presets')
+  button('view-overrides').onclick = () => switchView('overrides')
+  button('override-add').onclick = () => {
+    if (!state || state.view !== 'overrides' || busy) return
+    const agent = overrideSelector.value
+    if (!agent || !Object.hasOwn(roles, agent)) return
+    pendingOverrideAgents.add(agent)
+    message(`已添加 ${agent} 的独立覆盖草稿，填写要覆盖的字段后预览保存。`)
+    render()
+    const card = agents.querySelector(`[data-agent="${agent}"]`) as HTMLElement | null
+    card?.scrollIntoView({ block: 'nearest' })
+    ;(card?.querySelector(`#${agent}-model`) as HTMLInputElement | null)?.focus()
+  }
   for (const scope of ['project', 'user'] as const) button(scope).onclick = () => {
-    state = start(state!.files, scope)
+    pendingOverrideAgents.clear()
+    state = start(state!.files, scope, state!.view)
     message()
     render()
   }
@@ -584,13 +760,14 @@ export function mount(host: Host) {
   }
   button('discard').onclick = () => {
     drafts.delete(directory)
-    state = start(state!.files, state!.scope)
+    pendingOverrideAgents.clear()
+    state = start(state!.files, state!.scope, state!.view)
     message()
     render()
   }
   button('review').onclick = () => {
     const draft = state!
-    const { files, scope, changes, active, target: editing } = draft
+    const { files, scope, changes, active, target: editing, removeAgents } = draft
     try {
       const updated = applyEdit(files, draft)
       const next = { ...files, [scope]: updated }
@@ -607,8 +784,10 @@ export function mount(host: Host) {
         if (scope === 'user')
           preview.append(text('p', '其他项目可能引用此用户预设，本操作无法检查或修改它们。', 'warn'))
       }
-      if (draft.create || changes.length)
+      if (draft.create || changes.length || removeAgents?.length)
         preview.append(text('p', editing ? `${draft.create ? '新建' : '编辑'}预设：${editing}` : '编辑独立覆盖'))
+      if (removeAgents?.length)
+        preview.append(text('p', `删除独立覆盖：${removeAgents.join('、')}（将恢复继承预设或默认值）`, 'warn'))
       if (active !== undefined) preview.append(text('p', `本层预设：${files[scope].config.preset ?? '未设置'} → ${active ?? '移除选择'}`))
       const nextPreset = selected(next, 'project')
       preview.append(text('p', `保存后当前项目使用：${nextPreset || '无预设'}`))
@@ -617,22 +796,30 @@ export function mount(host: Host) {
       if (editing && nextPreset !== editing && (changes.length || draft.create))
         preview.append(text('p', '正在编辑的预设在当前项目中未启用。', 'warn'))
       const affected = new Set(changes.map(c => c.agent))
+      for (const agent of removeAgents ?? []) affected.add(agent)
       if (active !== undefined || draft.remove) for (const agent of Object.keys(roles)) affected.add(agent)
       for (const agent of affected) {
         const after = resolve(next, agent)
         const before = resolve(files, agent)
-        const lines = changes.filter(c => c.agent === agent).map(c => {
+        const lines: string[] = []
+        if (removeAgents?.includes(agent)) lines.push('独立覆盖：删除（恢复继承）')
+        for (const c of changes.filter(item => item.agent === agent)) {
           const current = localAgent(files, draft, agent)?.[c.field]
           if (c.field === 'prompt' || c.field === 'orchestratorPrompt') {
             const label = c.field
-            if (c.value === undefined) return `${label}：恢复默认（清除本层覆盖）`
-            const oldLength = typeof current === 'string' ? current.length : 0
-            return `${label}：${current === undefined ? '新增覆盖' : '修改覆盖'}（${oldLength} → ${c.value.length} 字符）`
+            if (c.value === undefined) lines.push(`${label}：恢复默认（清除本层覆盖）`)
+            else {
+              const oldLength = typeof current === 'string' ? current.length : 0
+              lines.push(`${label}：${current === undefined ? '新增覆盖' : '修改覆盖'}（${oldLength} → ${c.value.length} 字符）`)
+            }
+          } else {
+            lines.push(`${c.field}：${current ?? '继承'} → ${c.value ?? '继承'}`)
           }
-          return `${c.field}：${current ?? '继承'} → ${c.value ?? '继承'}`
-        })
+        }
         const info = text('p', [agent, ...lines].join(' · '))
-        info.append(document.createElement('br'), text('small', `预计：${after.model || '跟随会话'} · ${after.variant || '默认'}（${after.modelSource} / ${after.variantSource}）`))
+        const promptAfter = configuredPrompt(next, agent, 'prompt', { scope: 'project', changes: [] })
+        const orchAfter = configuredPrompt(next, agent, 'orchestratorPrompt', { scope: 'project', changes: [] })
+        info.append(document.createElement('br'), text('small', `预计：${after.model || '跟随会话'} · ${after.variant || '默认'}（${after.modelSource} / ${after.variantSource}） · 提示词：${promptAfter.value ? `${promptAfter.source}（${promptAfter.value.length} 字符）` : '默认'}${orchAfter.value ? ` + ${orchAfter.source} 附加` : ''}`))
         if (before.model !== after.model && after.variant)
           info.append(text('div', `请确认新模型支持 ${after.variant}`, 'warn'))
         const promptChanges = changes.filter(c => c.agent === agent && (c.field === 'prompt' || c.field === 'orchestratorPrompt'))
@@ -652,7 +839,7 @@ export function mount(host: Host) {
           else
             info.append(text('div', '保存并重新加载 Oceanus / OpenCode 后恢复默认系统提示词。', 'sub'))
         }
-        if (lines.length && before.model === after.model && before.variant === after.variant && (!editing || nextPreset === editing) && !promptChanges.length)
+        if (lines.length && before.model === after.model && before.variant === after.variant && (!editing || nextPreset === editing) && !promptChanges.length && !removeAgents?.includes(agent))
           info.append(text('div', '当前项目推算结果未变化，请检查覆盖优先级。', 'warn'))
         preview.append(info)
       }
@@ -669,8 +856,11 @@ export function mount(host: Host) {
           assertFresh(files, latest)
           await host.writeFile(updated.path, updated.text)
           drafts.delete(key)
+          pendingOverrideAgents.clear()
           if (version !== current) return
-          state = active === null || draft.remove ? start(next, scope) : { files: next, scope, changes: [], target: editing }
+          state = active === null || draft.remove
+            ? start(next, scope, draft.view)
+            : { files: next, scope, view: draft.view, changes: [], target: editing }
           render()
           message(`已保存：${path}。请重新加载 Oceanus / OpenCode 以确保生效。`, 'ok')
           byId('status').scrollIntoView({ block: 'nearest' })
@@ -697,6 +887,7 @@ export function mount(host: Host) {
     if (directory === dir) return
     if (state && count(state)) drafts.set(directory, state)
     directory = dir
+    pendingOverrideAgents.clear()
     prompts = null
     promptsError = ''
     promptsLoading = false

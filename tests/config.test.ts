@@ -114,7 +114,22 @@ test('提示词覆盖按原文保存、清除，并按层级解析继承值', as
     {agent:'oracle',field:'prompt'},
     {agent:'oracle',field:'orchestratorPrompt'},
   ]})
-  expect(files.project.config.presets?.base.oracle).toEqual({})
+  expect(files.project.config.presets?.base.oracle).toBeUndefined()
   expect(configuredPrompt(files,'oracle','prompt',edit).value).toBe('用户预设提示词')
   expect(() => applyEdit(files,{scope:'project',target:'base',changes:[{agent:'oracle',field:'prompt',value:'   '}]})).toThrow()
+})
+
+test('独立 Agent 覆盖可整体删除，且不影响预设和模型字段', async () => {
+  const files = await load(async path => path.startsWith('~') ? missing() : {content:
+    '{"preset":"A","agents":{"oracle":{"model":"a/b","prompt":"自定义"}},"presets":{"A":{"oracle":{"model":"c/d"}}}}'}, '/repo')
+  expect(files.project.config.agents?.oracle).toEqual({model:'a/b',prompt:'自定义'})
+  files.project = applyEdit(files,{scope:'project',removeAgents:['oracle'],changes:[]})
+  expect(files.project.config.agents).toBeUndefined()
+  expect(files.project.config.presets?.A.oracle).toEqual({model:'c/d'})
+  expect(resolve(files,'oracle')).toMatchObject({model:'c/d'})
+  expect(() => applyEdit(files,{scope:'project',removeAgents:['oracle'],changes:[{agent:'oracle',field:'model',value:'x/y'}]})).toThrow()
+  expect(() => applyEdit(files,{scope:'project',target:'A',removeAgents:['oracle'],changes:[]})).toThrow()
+  files.project = applyEdit(files,{scope:'project',changes:[{agent:'fixer',field:'model',value:'x/y'}]})
+  files.project = applyEdit(files,{scope:'project',changes:[{agent:'fixer',field:'model'}]})
+  expect(files.project.config.agents).toBeUndefined()
 })

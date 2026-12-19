@@ -36,7 +36,8 @@ small,.hint{color:var(--muted);font-size:.86em}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;margin:0 0 10px;box-shadow:0 1px 2px rgba(0,0,0,.03)}
 .section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
 .section-title{font-size:12px;font-weight:700;letter-spacing:.03em;color:var(--muted);text-transform:uppercase}
-.pill{display:inline-flex;align-items:center;max-width:68%;padding:2px 8px;border-radius:999px;background:var(--soft);border:1px solid var(--line);font-size:.82em;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pill{display:inline-block;vertical-align:middle;max-width:100%;padding:2px 8px;border-radius:999px;background:var(--soft);border:1px solid var(--line);font-size:.82em;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#presets .section-head .pill{max-width:68%}
 label,.field-label{display:block;font-size:12px;font-weight:600;color:var(--muted);margin:8px 0 4px}
 .control,select,input,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 9px;min-width:0;outline:none;transition:border-color .12s,box-shadow .12s}
 .control:focus,input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 22%,transparent)}
@@ -58,8 +59,41 @@ button:disabled{opacity:.48;cursor:not-allowed}
 .new-preset{margin-top:7px}
 .new-preset input{width:100%}
 .preset-panel #pending{margin-bottom:0}
+.view-tabs{display:flex;gap:3px;padding:3px;margin:0 0 10px;border-radius:11px;background:var(--soft);border:1px solid var(--line)}
+.view-tabs button{flex:1;border:0;background:transparent;color:var(--muted);padding:7px 8px;border-radius:8px;font-weight:500;min-width:0}
+.view-tabs button[aria-pressed=true]{background:var(--bg);color:var(--fg);font-weight:650;box-shadow:0 1px 3px rgba(0,0,0,.12)}
+.view-tabs small{display:inline-block;margin-left:3px;font-size:10px;opacity:.75}
 .path-line{font-family:var(--mono);font-size:11px;color:var(--muted);margin:8px 0 2px;overflow-wrap:anywhere}
 .status-line{margin:6px 0 8px;font-size:12px;color:var(--muted);min-height:18px}
+.effective-card{padding:0}
+.effective-card > summary{list-style:none;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;padding:10px 12px;cursor:pointer}
+.effective-card > summary::-webkit-details-marker{display:none}
+.effective-card > summary::after{content:'展开';font-size:11px;color:var(--muted);justify-self:end}
+.effective-card[open] > summary::after{content:'收起'}
+.effective-card[open] > summary{border-bottom:1px solid var(--line)}
+.effective-title{font-size:12px;font-weight:700;color:var(--muted);letter-spacing:.02em;min-width:0}
+.effective-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
+.effective-badge{display:inline-block;flex:0 1 auto;max-width:100%;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;border-radius:10px}
+.effective-body{padding:4px 12px 10px}
+.effective-note{margin:4px 0 4px}
+.effective-row{display:flex;align-items:center;flex-wrap:wrap;gap:5px 8px;padding:7px 0;border-top:1px dashed var(--line)}
+.effective-row:first-of-type{border-top:0}
+.effective-agent{flex:1;min-width:86px;display:flex;flex-direction:column;line-height:1.35}
+.effective-agent strong{font-size:12px}
+.effective-agent small{font-size:10.5px}
+.effective-values{display:flex;align-items:center;gap:5px;flex-wrap:wrap;max-width:68%;justify-content:flex-end}
+.effective-values code{font-family:var(--mono);font-size:10.5px;max-width:150px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.effective-prompt{flex:0 0 100%;font-size:10.5px;color:var(--muted);overflow-wrap:anywhere}
+.override-toolbar .refresh-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px}
+.override-toolbar select{flex:1;min-width:0;background:var(--bg)}
+.override-note{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.override-footer{display:flex;justify-content:flex-end;gap:6px;margin-top:10px;padding-top:9px;border-top:1px dashed var(--line)}
+.override-remove{padding:10px 12px}
+.override-remove p{margin-top:0}
+.empty-state{padding:20px 12px;text-align:center;color:var(--muted)}
+.empty-state p{margin:0 0 6px}
+.override-pending{font-size:10px;color:var(--accent);font-weight:600}
+.override-removed{opacity:.85}
 .status-line.error{color:var(--oc-error-text,#c0392b)}
 .status-line.ok{color:var(--oc-success-text,#15803d)}
 .warn{color:var(--oc-warning-text,#b45309)}
@@ -142,6 +176,10 @@ details.advanced[open] > summary::after{content:'－'}
     <button id="user" type="button">用户默认</button>
     <button id="project" type="button">当前项目</button>
   </nav>
+  <nav id="view-tabs" class="view-tabs" aria-label="配置类型">
+    <button id="view-presets" type="button" aria-pressed="true">预设配置</button>
+    <button id="view-overrides" type="button" aria-pressed="false">独立覆盖</button>
+  </nav>
   <section id="presets" class="card" hidden>
     <div class="section-head"><span class="section-title">预设</span><span id="preset" class="pill"></span></div>
     <label class="field-label" for="target">编辑对象</label>
@@ -158,9 +196,23 @@ details.advanced[open] > summary::after{content:'－'}
     </div>
     <p id="pending" class="hint warn"></p>
   </section>
+  <section id="override-toolbar" class="card override-toolbar" hidden>
+    <div class="section-head"><span class="section-title">独立 Agent 覆盖</span><span id="override-count" class="pill"></span></div>
+    <p class="hint">独立覆盖优先级高于所有预设，可单独新增、编辑或删除。</p>
+    <div class="refresh-row">
+      <select id="override-target" aria-label="选择要添加独立覆盖的 Agent"></select>
+      <button id="override-add" class="btn small" type="button">添加独立覆盖</button>
+    </div>
+  </section>
   <p id="path" class="path-line"></p>
   <p id="note" class="hint"></p>
   <p id="status" class="status-line" role="status">正在读取配置…</p>
+  <details id="effective" class="card effective-card" hidden>
+    <summary>
+      <span class="effective-head"><span id="effective-title" class="effective-title">最终生效配置</span><span id="effective-badge" class="pill effective-badge"></span></span>
+    </summary>
+    <div id="effective-body" class="effective-body"></div>
+  </details>
   <section id="agents" class="agent-list"></section>
   <section id="preview" class="card" hidden></section>
   <footer class="action-bar">
